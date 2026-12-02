@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn web_rebind_is_empty_when_nothing_was_rebound() {
-        assert!(Keymap::default().web_rebind().is_empty());
+        assert_eq!(Keymap::default().web_rebind(), BTreeMap::new());
     }
 
     #[test]

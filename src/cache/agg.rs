@@ -296,12 +296,7 @@ pub fn aggregate<S: Source + ?Sized>(
             sess.line_start as usize..(sess.line_start as usize + sess.line_count as usize);
         let fallback_model_id = sess.session_model_id;
 
-        for (local_i, line) in lines_s
-            .get(line_range.clone())
-            .unwrap_or(&[])
-            .iter()
-            .enumerate()
-        {
+        for (local_i, line) in lines_s.get(line_range).unwrap_or(&[]).iter().enumerate() {
             if line.flags & LINE_DUPLICATE != 0 {
                 continue;
             }

@@ -188,7 +188,11 @@ fn try_load_cached_header(path: &Path) -> Option<Session> {
         return None;
     }
     let data = fs::read(dir.join(format!("{key}.bin"))).ok()?;
-    postcard::from_bytes(&data).ok()
+    let mut session: Session = postcard::from_bytes(&data).ok()?;
+    // `.bin` skips this field; fill it from the meta we just verified so
+    // callers (web generate's incremental stamp) don't have to re-stat.
+    session.fingerprint = Some((cur_mtime, cur_size));
+    Some(session)
 }
 
 /// Read both header and messages from the per-session cache.
@@ -893,6 +897,7 @@ pub fn parse_session_resumable(path: &Path) -> Option<(Session, Option<Resume>)>
         ));
     }
     let mmap = map_file(path)?;
+    advise_scan(&mmap, 0, mmap.len());
     // Strip a UTF-8 BOM (files round-tripped through editors add one) so
     // the first line's JSON parse doesn't silently fail.
     let bom = if mmap.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -921,6 +926,10 @@ pub fn parse_session_tail(path: &Path, prev: Resume) -> Option<(Session, Option<
         return None;
     }
     let data = &mmap[off..];
+    // Only the tail is scanned. WillNeed on the whole mapping is what
+    // made every run hang ~1.5s on a multi-GB live session: the kernel
+    // paged in gigabytes we never parse.
+    advise_scan(&mmap, off, data.len());
     let mut b = SessionBuilder::with_capacity(data.len() / 600);
     let resume = parse_lines(data, &mut b).and_then(|rel| Resume::at(&mmap, off + rel, 0));
     Some((build_session(path, b, None), resume))
@@ -933,15 +942,22 @@ fn map_file(path: &Path) -> Option<memmap2::Mmap> {
     // Claude Code session files are append-only in practice, so this is
     // accepted rather than paying a defensive full read.
     #[allow(unsafe_code)]
-    let mmap = unsafe { memmap2::Mmap::map(&file).ok()? };
-    // Every byte gets read (the newline scan), so ask for all of it up
-    // front. Without this a log that isn't in the page cache is read in
-    // single-page faults, each a synchronous SSD round trip — ~40 µs
-    // per 16 KiB, ~1.5 s for a 540 MB session — and even cached pages
-    // fault in ~30% slower.
+    unsafe { memmap2::Mmap::map(&file) }.ok()
+}
+
+/// Sequential readahead for a linear newline scan of `mmap[offset..offset+len]`.
+///
+/// `WillNeed` on the whole mapping was the 1–2 s hang: a live session's
+/// log can be multiple GB, and the tail parse only needs the bytes after
+/// the resume offset. Sequential is the readahead hint for a front-to-back
+/// scan without paging in a prefix we will never touch. Without any hint
+/// a cold full parse faults in one page at a time (~1.5 s for 540 MB).
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn advise_scan(mmap: &memmap2::Mmap, offset: usize, len: usize) {
     #[cfg(unix)]
-    let _ = mmap.advise(memmap2::Advice::WillNeed);
-    Some(mmap)
+    if len > 0 {
+        let _ = mmap.advise_range(memmap2::Advice::Sequential, offset, len);
+    }
 }
 
 /// The resume point for a session loaded from a per-session cache entry

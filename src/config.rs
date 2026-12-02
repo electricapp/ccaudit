@@ -184,8 +184,8 @@ mod tests {
     #[test]
     fn empty_object_is_a_valid_config() {
         let c = parse("{}").expect("empty config");
-        assert!(c.prices.is_empty());
-        assert!(c.sources.is_empty());
+        assert_eq!(c.prices.len(), 0);
+        assert_eq!(c.sources.len(), 0);
         assert_eq!(c.source, None);
     }
 

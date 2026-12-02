@@ -198,13 +198,16 @@ ccaudit keeps two purpose-built caches under `~/.claude/ccaudit-cache/`. CLI rep
     │                                            from <source>.db so the heatmap
     │                                            can't drift from the CLI
     ├── search.json                       ◄── word → session posting list
+    ├── .stamp / .derived                 ◄── incremental generate cache
     └── s/
-        └── <pi>_<si>.json                ◄── per-session message tree,
+        └── <path-hash>.json              ◄── per-session message tree,
                                               lazy-loaded by the browser
                                               only when that session is opened
 ```
 
-The browser reads `sources.json`, then fetches that provider's `index.json` once and renders the dashboard / table from it. Opening a session is one HTTP GET for `<pi>_<si>.json`; repeat opens hit the browser's HTTP cache. The bundled HTTP server is a 10-line static file handler, no API.
+The browser reads `sources.json`, then fetches that provider's `index.json` once and renders the dashboard / table from it. Opening a session is one HTTP GET for `<path-hash>.json`; repeat opens hit the browser's HTTP cache. The bundled HTTP server is a 10-line static file handler, no API.
+
+A subsequent `ccaudit web` with no log (or price) changes is a no-op past the header load: `.stamp` matches, the 100s-of-MB `s/` tree is left alone, and the server starts. When a session *has* changed, only that session's JSON is rewritten; search words / hourly histograms / tool counts for the rest are reused from `.derived`.
 
 Every provider with logs on the machine is generated into the bundle, so the header's source dropdown switches between them client-side — no regeneration, and `--no-serve` exports stay self-contained. `--source` picks which provider the bundle opens on, and which one `reset` returns to.
 

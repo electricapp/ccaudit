@@ -7,7 +7,7 @@ edition = "2024"
 # (transitive deps compile as far back as 1.88) — ccaudit ships prebuilt
 # binaries and tracks stable, so there's no older-compiler audience to
 # hold the codebase back for.
-rust-version = "1.97"
+rust-version = "1.100"
 description = "Fast Claude Code log viewer — CLI + TUI + web. Token usage, cost, and full conversation history."
 license = "MIT"
 readme = "README.md"

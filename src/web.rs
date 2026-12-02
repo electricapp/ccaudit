@@ -1,12 +1,13 @@
 use crate::cache::LoadedCache;
 use crate::parse::{self, MessageKind, Project};
-use crate::source::day_to_date;
+use crate::source::{day_to_date, path_hash};
 use crate::style;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // What the web app actually consumes per project: just the name
 // (display + filter key) and the session list. Per-project totals
@@ -257,6 +258,225 @@ pub fn write_shell(
     write_index_html(out_dir, key_overrides)
 }
 
+// Incremental generate cache. Bump when the session JSON shape, the
+// tokenize keep-rules, or the hourly/tool_counts layout change — a
+// leftover `.derived` would otherwise look fresh forever.
+const WEB_CACHE_VERSION: u32 = 1;
+const STAMP_NAME: &str = ".stamp";
+const DERIVED_NAME: &str = ".derived";
+
+#[derive(Serialize, Deserialize)]
+struct Stamp {
+    version: u32,
+    digest: u64,
+}
+
+// Per-session artifacts that need message bodies to compute. Stored so
+// a later generate can skip loading `.msgs` (and rewriting the JSON)
+// when the JSONL fingerprint still matches.
+#[derive(Clone, Serialize, Deserialize)]
+struct DerivedSession {
+    mtime: u64,
+    size: u64,
+    words: Vec<String>,
+    hourly: Vec<[u64; 5]>,
+    tool_counts: FxHashMap<String, u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DerivedFile {
+    version: u32,
+    entries: Vec<(u64, DerivedSession)>,
+}
+
+struct PerSession {
+    path_hash: u64,
+    filename: String,
+    derived: DerivedSession,
+}
+
+fn session_json_name(path: &Path) -> String {
+    format!("{:016x}.json", path_hash(path))
+}
+
+fn session_fingerprint(session: &parse::Session) -> (u64, u64) {
+    session
+        .fingerprint
+        .or_else(|| parse::file_fingerprint(&session.file_path))
+        .unwrap_or((0, 0))
+}
+
+const fn absorb(h: &mut u64, x: u64) {
+    *h ^= x;
+    *h = h.wrapping_mul(0x0100_0000_01b3);
+}
+
+/// Fingerprint of everything `index.json` / `search.json` depend on.
+/// JSONL mtime+size catch content edits; preagg costs catch a price-table
+/// rebuild that would otherwise leave the heatmap showing yesterday's rates.
+fn input_digest(projects: &[Project], cache: &LoadedCache) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325;
+    absorb(&mut h, u64::from(WEB_CACHE_VERSION));
+    for project in projects {
+        absorb(&mut h, crate::source::fnv1a(project.name.as_bytes()));
+        for session in &project.sessions {
+            absorb(&mut h, path_hash(&session.file_path));
+            let (mt, sz) = session_fingerprint(session);
+            absorb(&mut h, mt);
+            absorb(&mut h, sz);
+            absorb(&mut h, session.cost.to_bits());
+            absorb(&mut h, u64::from(session.msg_count));
+        }
+    }
+    for p in cache.preaggs() {
+        absorb(&mut h, p.day as u64);
+        absorb(&mut h, u64::from(p.project_id));
+        absorb(&mut h, u64::from(p.model_id));
+        absorb(&mut h, u64::from(p.input));
+        absorb(&mut h, u64::from(p.output));
+        absorb(&mut h, u64::from(p.cache_read));
+        absorb(&mut h, u64::from(p.cache_create));
+        absorb(&mut h, p.cost_input.to_bits());
+        absorb(&mut h, p.cost_output.to_bits());
+        absorb(&mut h, p.cost_cache_read.to_bits());
+        absorb(&mut h, p.cost_cache_create.to_bits());
+    }
+    h
+}
+
+fn read_stamp(out_dir: &Path) -> Option<Stamp> {
+    let bytes = fs::read(out_dir.join(STAMP_NAME)).ok()?;
+    postcard::from_bytes(&bytes).ok()
+}
+
+fn write_stamp(out_dir: &Path, digest: u64) -> std::io::Result<()> {
+    let bytes = postcard::to_allocvec(&Stamp {
+        version: WEB_CACHE_VERSION,
+        digest,
+    })
+    .map_err(std::io::Error::other)?;
+    fs::write(out_dir.join(STAMP_NAME), bytes)
+}
+
+fn load_derived(out_dir: &Path) -> FxHashMap<u64, DerivedSession> {
+    let Ok(bytes) = fs::read(out_dir.join(DERIVED_NAME)) else {
+        return FxHashMap::default();
+    };
+    let Ok(file) = postcard::from_bytes::<DerivedFile>(&bytes) else {
+        return FxHashMap::default();
+    };
+    if file.version != WEB_CACHE_VERSION {
+        return FxHashMap::default();
+    }
+    file.entries.into_iter().collect()
+}
+
+fn save_derived(out_dir: &Path, entries: Vec<(u64, DerivedSession)>) -> std::io::Result<()> {
+    let bytes = postcard::to_allocvec(&DerivedFile {
+        version: WEB_CACHE_VERSION,
+        entries,
+    })
+    .map_err(std::io::Error::other)?;
+    fs::write(out_dir.join(DERIVED_NAME), bytes)
+}
+
+fn is_fresh(out_dir: &Path, projects: &[Project], digest: u64) -> bool {
+    let Some(stamp) = read_stamp(out_dir) else {
+        return false;
+    };
+    if stamp.version != WEB_CACHE_VERSION || stamp.digest != digest {
+        return false;
+    }
+    if !out_dir.join("index.json").is_file() || !out_dir.join("search.json").is_file() {
+        return false;
+    }
+    // Spot-check every session file the stamp claims to cover. A wiped
+    // `s/` with a leftover stamp would otherwise serve a 404 on click.
+    let sessions_dir = out_dir.join("s");
+    projects
+        .iter()
+        .flat_map(|p| p.sessions.iter())
+        .all(|s| sessions_dir.join(session_json_name(&s.file_path)).is_file())
+}
+
+fn prune_session_files(dir: &Path, keep: &FxHashSet<String>) -> std::io::Result<()> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for ent in rd {
+        let ent = ent?;
+        let name = ent.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !keep.contains(name_str) {
+            let _ = fs::remove_file(ent.path());
+        }
+    }
+    Ok(())
+}
+
+fn write_session_json(path: &Path, messages: &[parse::Message]) -> std::io::Result<()> {
+    let file = fs::File::create(path)?;
+    let mut w = BufWriter::new(file);
+    serde_json::to_writer(&mut w, messages).map_err(std::io::Error::other)?;
+    w.flush()
+}
+
+fn derive_from_messages(session: &parse::Session, messages: &[parse::Message]) -> DerivedSession {
+    let mut words: FxHashSet<String> = FxHashSet::default();
+    for msg in messages {
+        match msg.kind {
+            MessageKind::User | MessageKind::Assistant | MessageKind::ToolUse => {
+                tokenize_into(&msg.content, &mut words);
+            }
+            _ => {}
+        }
+    }
+    // `summary` is the title the UI shows and never appears in
+    // `messages`, so without this a word from a session's visible
+    // title couldn't find it.
+    if let Some(s) = session.summary.as_deref() {
+        tokenize_into(s, &mut words);
+    }
+    // Whole id, not tokenized: a UUID would split into five hex
+    // chunks, none of which a pasted id prefix-matches.
+    let _ = words.insert(session.id.to_lowercase());
+    let (mtime, size) = session_fingerprint(session);
+    DerivedSession {
+        mtime,
+        size,
+        words: words.into_iter().collect(),
+        hourly: build_hourly_from(messages),
+        tool_counts: build_tool_counts_from(messages),
+    }
+}
+
+fn load_session_messages(session: &parse::Session) -> Vec<parse::Message> {
+    parse::load_messages_for(&session.file_path)
+        .or_else(|| parse::parse_session(&session.file_path).map(|s| s.messages))
+        .unwrap_or_default()
+}
+
+#[allow(clippy::print_stderr)]
+fn report_wrote(out_dir: &Path, projects: &[Project], quiet: bool) {
+    if quiet {
+        return;
+    }
+    let index_size = fs::metadata(out_dir.join("index.json"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let total_session_files: usize = projects.iter().map(|p| p.sessions.len()).sum();
+    eprintln!(
+        "wrote {} ({} index + {} session files)",
+        out_dir.display(),
+        fmt_bytes(index_size),
+        total_session_files
+    );
+}
+
 // Prints build-stats lines ("search index: …KB", "wrote …") to stderr
 // so the user sees what the `ccaudit web` run produced. Suppressed when
 // `CCAUDIT_QUIET=1` (set by the bench harness and any caller that
@@ -264,114 +484,109 @@ pub fn write_shell(
 //
 // `out_dir` is one provider's subdirectory of the bundle — the shared
 // HTML shell above it is written once by [`write_shell`].
+//
+// Warm runs skip work whose JSONL fingerprint hasn't moved: session
+// JSON files are keyed by path hash (stable across project reorder),
+// `.derived` remembers per-session search words / hourly / tool counts,
+// and `.stamp` lets an unchanged tree return without rewriting the
+// 100s-of-MB `s/` tree at all.
 #[allow(clippy::print_stderr)]
 pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> std::io::Result<()> {
     use rayon::prelude::*;
     let quiet = std::env::var_os("CCAUDIT_QUIET").is_some();
+    let prof = std::env::var_os("CCAUDIT_PROF").is_some();
+    let t0 = std::time::Instant::now();
+    let digest = input_digest(projects, cache);
 
-    // Start the per-session output dir clean: sessions/projects can
-    // renumber between generates, so stale `{pi}_{si}.json` files from a
-    // previous run would otherwise linger (and stay referenced by nothing,
-    // or worse, by a now-different session). Remove just the `s/` subdir —
-    // index.html and friends in out_dir must survive — then recreate it.
-    let sessions_dir = out_dir.join("s");
-    match fs::remove_dir_all(&sessions_dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if is_fresh(out_dir, projects, digest) {
+        report_wrote(out_dir, projects, quiet);
+        if prof {
+            eprintln!("web: skip ({:?})", t0.elapsed());
+        }
+        return Ok(());
     }
+
+    let sessions_dir = out_dir.join("s");
     fs::create_dir_all(&sessions_dir)?;
 
-    // Collect all (pi, si, session) tuples for parallel processing
-    let all_sessions: Vec<(usize, usize, &parse::Session)> = projects
-        .iter()
-        .enumerate()
-        .flat_map(|(pi, p)| {
-            p.sessions
-                .iter()
-                .enumerate()
-                .map(move |(si, s)| (pi, si, s))
-        })
-        .collect();
+    let all_sessions: Vec<&parse::Session> =
+        projects.iter().flat_map(|p| p.sessions.iter()).collect();
 
-    // Parallel: load each session's `.msgs` blob once, derive everything
-    // that needs message content (tokenized search words, hourly
-    // breakdown, tool-use histogram), stream the per-session JSON to
-    // disk, then drop the messages. This is the only place that touches
-    // `.msgs` during web generate — the session-list path must never
-    // hold message content in memory.
-    struct PerSession {
-        words: FxHashSet<String>,
-        hourly: Vec<[u64; 5]>,
-        tool_counts: FxHashMap<String, u32>,
-    }
-    // Each session returns a Result so a per-session JSON write failure
-    // surfaces as an io::Error instead of being silently swallowed while
-    // index.json still references the (missing/partial) file.
+    let derived = load_derived(out_dir);
+    let hits = AtomicUsize::new(0);
+    let misses = AtomicUsize::new(0);
+
+    // Parallel: reuse a session whose JSONL fingerprint still matches
+    // `.derived` + `s/<hash>.json`. A miss loads `.msgs` once, writes
+    // the JSON, and derives search words / hourly / tool counts — then
+    // drops the messages. This is the only place that touches `.msgs`
+    // during web generate.
     let per_session: Vec<std::io::Result<PerSession>> = all_sessions
         .par_iter()
-        .map(|&(pi, si, session)| {
-            let messages: Vec<parse::Message> = parse::load_messages_for(&session.file_path)
-                .or_else(|| parse::parse_session(&session.file_path).map(|s| s.messages))
-                .unwrap_or_default();
-            let filename = format!("{pi}_{si}.json");
-            let file = fs::File::create(sessions_dir.join(&filename))?;
-            let mut w = BufWriter::new(file);
-            serde_json::to_writer(&mut w, &messages).map_err(std::io::Error::other)?;
-            w.flush()?;
-            let mut words: FxHashSet<String> = FxHashSet::default();
-            for msg in &messages {
-                match msg.kind {
-                    MessageKind::User | MessageKind::Assistant | MessageKind::ToolUse => {
-                        tokenize_into(&msg.content, &mut words);
+        .map(|session| {
+            let hash = path_hash(&session.file_path);
+            let filename = session_json_name(&session.file_path);
+            let json_path = sessions_dir.join(&filename);
+            let (mtime, size) = session_fingerprint(session);
+            if let Some(d) = derived.get(&hash) {
+                if d.mtime == mtime && d.size == size {
+                    if !json_path.is_file() {
+                        let messages = load_session_messages(session);
+                        write_session_json(&json_path, &messages)?;
                     }
-                    _ => {}
+                    let _ = hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(PerSession {
+                        path_hash: hash,
+                        filename,
+                        derived: d.clone(),
+                    });
                 }
             }
-            // `summary` is the title the UI shows and never appears in
-            // `messages`, so without this a word from a session's visible
-            // title couldn't find it.
-            if let Some(s) = session.summary.as_deref() {
-                tokenize_into(s, &mut words);
-            }
-            // Whole id, not tokenized: a UUID would split into five hex
-            // chunks, none of which a pasted id prefix-matches.
-            let _ = words.insert(session.id.to_lowercase());
+            let _ = misses.fetch_add(1, Ordering::Relaxed);
+            let messages = load_session_messages(session);
+            write_session_json(&json_path, &messages)?;
             Ok(PerSession {
-                words,
-                hourly: build_hourly_from(&messages),
-                tool_counts: build_tool_counts_from(&messages),
+                path_hash: hash,
+                filename,
+                derived: derive_from_messages(session, &messages),
             })
         })
         .collect();
-    // Propagate the first per-session error after the parallel section.
     let per_session: Vec<PerSession> = per_session
         .into_iter()
         .collect::<std::io::Result<Vec<_>>>()?;
 
-    // Build index sequentially. `per_session` is in flat (pi,si) order
-    // matching `all_sessions`, so we pop the front of an iterator as we
-    // re-walk the projects tree — moves hourly/tool_counts into the
-    // IndexSession instead of cloning.
+    let keep: FxHashSet<String> = per_session.iter().map(|ps| ps.filename.clone()).collect();
+    prune_session_files(&sessions_dir, &keep)?;
+
+    // Build index sequentially. `per_session` is in flat project→session
+    // order matching `all_sessions`, so we pop the front of an iterator
+    // as we re-walk the projects tree — moves hourly/tool_counts into
+    // the IndexSession instead of cloning.
     let mut per_session_iter = per_session.into_iter();
-    let mut per_session_words: Vec<FxHashSet<String>> = Vec::with_capacity(all_sessions.len());
+    let mut derived_entries: Vec<(u64, DerivedSession)> = Vec::with_capacity(all_sessions.len());
+    let mut per_session_words: Vec<Vec<String>> = Vec::with_capacity(all_sessions.len());
     let index: Vec<IndexProject> = projects
         .iter()
-        .enumerate()
-        .map(|(pi, project)| {
+        .map(|project| {
             let idx_sessions: Vec<IndexSession> = project
                 .sessions
                 .iter()
-                .enumerate()
-                .map(|(si, session)| {
-                    let filename = format!("{pi}_{si}.json");
+                .map(|session| {
                     let cost = session.cost;
-                    let ps = per_session_iter.next().unwrap_or(PerSession {
-                        words: FxHashSet::default(),
-                        hourly: Vec::new(),
-                        tool_counts: FxHashMap::default(),
+                    let ps = per_session_iter.next().unwrap_or_else(|| PerSession {
+                        path_hash: 0,
+                        filename: String::new(),
+                        derived: DerivedSession {
+                            mtime: 0,
+                            size: 0,
+                            words: Vec::new(),
+                            hourly: Vec::new(),
+                            tool_counts: FxHashMap::default(),
+                        },
                     });
-                    per_session_words.push(ps.words);
+                    derived_entries.push((ps.path_hash, ps.derived.clone()));
+                    per_session_words.push(ps.derived.words);
                     IndexSession {
                         id: &session.id,
                         resume_id: crate::source::claude_code::resume_target_of(&session.file_path)
@@ -393,9 +608,9 @@ pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> st
                         cost_output: session.cost_output,
                         cost_cache_read: session.cost_cache_read,
                         cost_cache_create: session.cost_cache_create,
-                        file: filename,
-                        hourly: ps.hourly,
-                        tool_counts: ps.tool_counts,
+                        file: ps.filename,
+                        hourly: ps.derived.hourly,
+                        tool_counts: ps.derived.tool_counts,
                     }
                 })
                 .collect();
@@ -407,12 +622,13 @@ pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> st
         })
         .collect();
 
-    // per_session_words is ordered same as all_sessions (flat project→session iteration)
-    // Drain each set so we move the strings into the posting-list map
-    // instead of cloning them. Pre-size to the total set-element count
+    save_derived(out_dir, derived_entries)?;
+
+    // Drain each word list so we move the strings into the posting-list
+    // map instead of cloning them. Pre-size to the total element count
     // (overshoots a bit since popular words appear in many sessions, but
     // avoids the rehash cascade of growing from default capacity).
-    let total_word_slots: usize = per_session_words.iter().map(FxHashSet::len).sum();
+    let total_word_slots: usize = per_session_words.iter().map(Vec::len).sum();
     let mut word_to_sessions: FxHashMap<String, Vec<usize>> =
         FxHashMap::with_capacity_and_hasher(total_word_slots, rustc_hash::FxBuildHasher);
     for (flat_idx, words) in per_session_words.into_iter().enumerate() {
@@ -441,7 +657,6 @@ pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> st
     serde_json::to_writer(&mut index_w, &index_doc).map_err(std::io::Error::other)?;
     index_w.flush()?;
     drop(index_w);
-    let index_size = fs::metadata(&index_path).map(|m| m.len()).unwrap_or(0);
 
     #[derive(Serialize)]
     struct SearchIndex {
@@ -462,15 +677,17 @@ pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> st
     if !quiet {
         eprintln!("search index: {}", fmt_bytes(search_size));
     }
+    report_wrote(out_dir, projects, quiet);
 
-    if !quiet {
-        let total_session_files: usize = projects.iter().map(|p| p.sessions.len()).sum();
-        eprintln!(
-            "wrote {} ({} index + {} session files)",
-            out_dir.display(),
-            fmt_bytes(index_size),
-            total_session_files
-        );
+    // Stamp last: it's the commit bit. A crash before this line leaves
+    // the previous stamp (or none), so the next run rebuilds rather than
+    // serving a half-written tree.
+    write_stamp(out_dir, digest)?;
+
+    if prof {
+        let hits = hits.load(Ordering::Relaxed);
+        let misses = misses.load(Ordering::Relaxed);
+        eprintln!("web: {hits} cached, {misses} rebuilt ({:?})", t0.elapsed());
     }
     Ok(())
 }
@@ -587,12 +804,12 @@ mod tests {
         assert_eq!(toks("a be the"), ["the"]);
         assert_eq!(toks("foo_bar, baz-qux"), ["baz", "foo_bar", "qux"]);
         assert_eq!(toks("404 2026 8080"), ["2026", "404", "8080"]);
-        assert!(toks("1234567 12345678").is_empty());
-        assert!(toks("7").is_empty());
+        assert_eq!(toks("1234567 12345678"), Vec::<String>::new());
+        assert_eq!(toks("7"), Vec::<String>::new());
         assert_eq!(toks("日本"), ["日本"]);
         assert_eq!(toks("café"), ["café"]);
         assert_eq!(toks("oauth2 utf8"), ["oauth2", "utf8"]);
-        assert!(toks("").is_empty());
+        assert_eq!(toks(""), Vec::<String>::new());
     }
 
     #[test]
@@ -601,5 +818,24 @@ mod tests {
             toks("ERROR:  Timeout\n\tretry"),
             ["error", "retry", "timeout"]
         );
+    }
+
+    #[test]
+    fn session_json_name_is_stable_hex() {
+        let a = session_json_name(Path::new("/tmp/foo.jsonl"));
+        let b = session_json_name(Path::new("/tmp/foo.jsonl"));
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 21);
+        assert!(
+            Path::new(&a)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
+            "{a}"
+        );
+        assert!(
+            a.as_bytes().iter().take(16).all(u8::is_ascii_hexdigit),
+            "{a}"
+        );
+        assert_ne!(session_json_name(Path::new("/tmp/bar.jsonl")), a);
     }
 }

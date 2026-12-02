@@ -25,7 +25,8 @@
 //     cache warm mmap         — mmap the existing .db
 //     cache::aggregate (day)  — fast pre-agg path (CLI `daily` / `monthly`)
 //     cache::aggregate (sess) — slow per-line dedup path (CLI `session`)
-//     web::generate           — full static-site materialization
+//     web::generate           — full static-site materialization (cold)
+//     web::generate (warm)    — stamp-hit no-op after a previous generate
 //
 //   Micro paths (drill into hot inner loops):
 //     parse_session (1 big file)
@@ -448,6 +449,13 @@ fn run_macro(
             },
         );
         record(out, &fmt_name(group, "web::generate"), s);
+        // Last cold sample left `web_out` populated; this measures the
+        // stamp-hit path that `ccaudit web` should take when logs haven't
+        // moved.
+        let s = time(runs, || {
+            web::generate(&parsed, &cached, &web_out).unwrap();
+        });
+        record(out, &fmt_name(group, "web::generate (warm)"), s);
     }
 }
 
