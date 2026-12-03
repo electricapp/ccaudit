@@ -166,10 +166,46 @@ fn load_once<S: Source + ?Sized>(source: &S) -> LoadedCache {
     if sources.is_empty() {
         return empty();
     }
-    if let Some(c) = try_hot_path(source, &sources) {
-        return c;
+    match try_hot_path(source, &sources) {
+        Ok(c) => c,
+        Err(why) => cold_rebuild(source, sources, &why),
     }
-    cold_rebuild(source, sources)
+}
+
+/// Why the `.db` couldn't serve a run as it stood. `CCAUDIT_PROF` prints
+/// it, so a slow run says what it was rebuilding for.
+enum Stale {
+    /// No `.db` to open.
+    Missing,
+    /// A `.db` this build can't read: `version` is the format it claims,
+    /// when its header names one.
+    Unreadable { version: Option<u32> },
+    /// `prices.json` is newer than the `.db`, whose costs may predate it.
+    PricesNewer,
+    /// The scanned logs differ from the ones the `.db` was built from.
+    Logs {
+        changed: usize,
+        added: usize,
+        removed: usize,
+    },
+}
+
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("no cache file"),
+            Self::Unreadable { version: Some(v) } if *v != VERSION => {
+                write!(f, "cache format v{v}, this build reads v{VERSION}")
+            }
+            Self::Unreadable { .. } => f.write_str("cache file torn or corrupt"),
+            Self::PricesNewer => f.write_str("prices.json is newer than the cache"),
+            Self::Logs {
+                changed,
+                added,
+                removed,
+            } => write!(f, "logs: {changed} changed, {added} new, {removed} gone"),
+        }
+    }
 }
 
 // ── mmap ──
@@ -201,36 +237,53 @@ fn prices_newer_than_db<S: Source + ?Sized>(source: &S) -> bool {
     }
 }
 
-fn try_hot_path<S: Source + ?Sized>(source: &S, sources: &[SourceFile]) -> Option<LoadedCache> {
+fn try_hot_path<S: Source + ?Sized>(
+    source: &S,
+    sources: &[SourceFile],
+) -> Result<LoadedCache, Stale> {
     if prices_newer_than_db(source) {
-        return None;
+        return Err(Stale::PricesNewer);
     }
-    let mmap = try_load_mmap(source)?;
-    let cache = cache_from_mmap(mmap)?;
-    if !validate(cache.sessions(), sources) {
-        return None;
+    let mmap = try_load_mmap(source).ok_or(Stale::Missing)?;
+    let version = db_version(&mmap);
+    let cache = cache_from_mmap(mmap).ok_or(Stale::Unreadable { version })?;
+    match log_diff(cache.sessions(), sources) {
+        Some(stale) => Err(stale),
+        None => Ok(cache),
     }
-    Some(cache)
 }
 
-fn validate(sessions: &[SessionEntry], sources: &[SourceFile]) -> bool {
-    if sessions.len() != sources.len() {
-        return false;
-    }
-    // Sessions on disk are now stored in `started_at` order rather than
+/// The format version a `.db`'s header claims, when it has ours.
+fn db_version(bytes: &[u8]) -> Option<u32> {
+    let header: &Header = bytemuck::try_from_bytes(bytes.get(..HDR_SZ)?).ok()?;
+    (header.magic == MAGIC).then_some(header.version)
+}
+
+/// How the scanned logs differ from the ones the `.db` holds; `None`
+/// when they match exactly.
+fn log_diff(sessions: &[SessionEntry], sources: &[SourceFile]) -> Option<Stale> {
+    // Sessions on disk are stored in `started_at` order rather than
     // path_hash order, so we can't zip-compare. Build a hash-map of
     // sources keyed by path_hash and look up each session.
     let src_by_hash: FxHashMap<u64, &SourceFile> =
         sources.iter().map(|s| (s.path_hash, s)).collect();
+    let mut found = 0;
+    let mut changed = 0;
     for entry in sessions {
-        let Some(src) = src_by_hash.get(&entry.path_hash) else {
-            return false;
-        };
-        if entry.mtime != src.mtime || entry.size != src.size {
-            return false;
+        if let Some(src) = src_by_hash.get(&entry.path_hash) {
+            found += 1;
+            if entry.mtime != src.mtime || entry.size != src.size {
+                changed += 1;
+            }
         }
     }
-    true
+    let removed = sessions.len() - found;
+    let added = sources.len().saturating_sub(found);
+    (changed + added + removed > 0).then_some(Stale::Logs {
+        changed,
+        added,
+        removed,
+    })
 }
 
 /// A cache carrying only the interned name tables.
@@ -366,7 +419,11 @@ fn cache_from_mmap(mmap: memmap2::Mmap) -> Option<LoadedCache> {
 // validation), keep every session whose fingerprint still matches, and
 // reparse only the ones that actually differ — and of those, only the
 // appended bytes when the old entry carries a resume point.
-fn cold_rebuild<S: Source + ?Sized>(source: &S, sources: Vec<SourceFile>) -> LoadedCache {
+fn cold_rebuild<S: Source + ?Sized>(
+    source: &S,
+    sources: Vec<SourceFile>,
+    why: &Stale,
+) -> LoadedCache {
     // Read in place: only the reused rows are copied (into the parsed
     // sessions `build` takes), and the map is dropped before
     // `finalize` renames the new `.db` over it.
@@ -400,36 +457,62 @@ fn cold_rebuild<S: Source + ?Sized>(source: &S, sources: Vec<SourceFile>) -> Loa
         }
     }
 
-    let parse = |(src, old_idx): &(SourceFile, Option<usize>)| -> Option<ParsedSession> {
-        let appended = old_idx.zip(existing.as_ref()).and_then(|(i, old)| {
-            let resume = old.sessions_ext().get(i)?.resume()?;
-            if src.size < resume.offset {
-                return None;
+    let old_resume = |old_idx: Option<usize>| {
+        let old = existing.as_ref()?;
+        old.sessions_ext().get(old_idx?)?.resume()
+    };
+    // A log whose old row can't resume is read whole: announce it when
+    // those reads add up to a wait.
+    let (whole, whole_bytes) = to_parse
+        .iter()
+        .filter(|(src, old_idx)| old_resume(*old_idx).is_none_or(|r| src.size < r.offset))
+        .fold((0, 0), |(n, bytes), (src, _)| (n + 1, bytes + src.size));
+    super::notice::announce_indexing(whole, whole_bytes);
+
+    let parse = |(src, old_idx): &(SourceFile, Option<usize>)| -> (Option<ParsedSession>, Reparse) {
+        let why = match (*old_idx, old_resume(*old_idx)) {
+            (None, _) => Reparse::New,
+            (Some(_), None) => Reparse::NoResume,
+            (Some(_), Some(resume)) if src.size < resume.offset => Reparse::Shrank,
+            (Some(i), Some(_)) => {
+                let appended = existing
+                    .as_ref()
+                    .and_then(|old| reconstruct_from_cache(old, i, src))
+                    .and_then(|prev| source.parse_appended(src, prev));
+                if appended.is_some() {
+                    return (appended, Reparse::Appended);
+                }
+                Reparse::Rewritten
             }
-            let prev = reconstruct_from_cache(old, i, src)?;
-            source.parse_appended(src, prev)
-        });
-        appended.or_else(|| source.parse_session(src))
+        };
+        (source.parse_session(src), why)
     };
 
     // Skip rayon for small batches: spawning + thread-pool overhead
     // dominates on a handful of sessions (typical "warm" reparse touches
     // 1–3 changed files). Threshold picked to amortize spinup roughly.
     const PAR_THRESHOLD: usize = 8;
-    let freshly_parsed: Vec<ParsedSession> = if to_parse.len() >= PAR_THRESHOLD {
-        to_parse.par_iter().filter_map(parse).collect()
+    let results: Vec<(Option<ParsedSession>, Reparse)> = if to_parse.len() >= PAR_THRESHOLD {
+        to_parse.par_iter().map(parse).collect()
     } else {
-        to_parse.iter().filter_map(parse).collect()
+        to_parse.iter().map(parse).collect()
     };
+    if std::env::var_os("CCAUDIT_PROF").is_some() {
+        report_rebuild(why, reusable.len(), &to_parse, &results);
+    }
 
-    let mut all_parsed: Vec<ParsedSession> = freshly_parsed;
+    let mut inputs: Vec<build::Input> = results
+        .into_iter()
+        .filter_map(|(p, _)| p.map(build::Input::Parsed))
+        .collect();
     let mut prior_rates: FxHashMap<String, ResolvedRate> = FxHashMap::default();
-    if let Some(old) = existing {
-        for (src, old_idx) in reusable {
-            if let Some(p) = reconstruct_from_cache(&old, old_idx, &src) {
-                all_parsed.push(p);
-            }
-        }
+    if let Some(old) = existing.as_ref() {
+        inputs.extend(reusable.iter().map(|(src, idx)| build::Input::Kept {
+            idx: *idx,
+            path_hash: src.path_hash,
+            mtime: src.mtime,
+            size: src.size,
+        }));
         // The old rates hold unless prices.json changed since they were
         // resolved; any other rate change is a different file or VERSION.
         if !prices_newer_than_db(source) {
@@ -439,15 +522,75 @@ fn cold_rebuild<S: Source + ?Sized>(source: &S, sources: Vec<SourceFile>) -> Loa
         }
     }
 
-    finalize(all_parsed, source, &prior_rates)
+    let built = build::build(inputs, existing.as_ref(), source, &prior_rates);
+    // The new `.db` replaces the one `existing` maps: unmap it first, as
+    // Windows won't rename over a mapped file.
+    drop(existing);
+    finalize(built, source)
 }
 
-fn finalize<S: Source + ?Sized>(
-    parsed: Vec<ParsedSession>,
-    source: &S,
-    prior_rates: &FxHashMap<String, ResolvedRate>,
-) -> LoadedCache {
-    let built: BuiltCache = build::build(parsed, source, prior_rates);
+/// How a changed log was brought into the rebuilt `.db`.
+#[derive(Clone, Copy)]
+enum Reparse {
+    /// Only the bytes after its old resume point were parsed.
+    Appended,
+    /// Parsed whole: the `.db` had no row for it.
+    New,
+    /// Parsed whole: its old row ended mid-line, so it couldn't resume.
+    NoResume,
+    /// Parsed whole: the log is now shorter than the old parse read.
+    Shrank,
+    /// Parsed whole: the bytes before the resume point changed.
+    Rewritten,
+}
+
+impl Reparse {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Appended => "appended",
+            Self::New => "new",
+            Self::NoResume => "no resume point",
+            Self::Shrank => "shrank",
+            Self::Rewritten => "rewritten",
+        }
+    }
+}
+
+/// The `CCAUDIT_PROF` account of a rebuild: why it ran, what each changed
+/// log cost, and the largest logs it parsed whole, with the reason.
+#[allow(clippy::print_stderr)]
+fn report_rebuild(
+    why: &Stale,
+    reused: usize,
+    to_parse: &[(SourceFile, Option<usize>)],
+    results: &[(Option<ParsedSession>, Reparse)],
+) {
+    let mut appended = 0;
+    let mut whole: Vec<(&SourceFile, Reparse)> = Vec::new();
+    for ((src, _), (_, how)) in to_parse.iter().zip(results) {
+        match how {
+            Reparse::Appended => appended += 1,
+            _ => whole.push((src, *how)),
+        }
+    }
+    let whole_bytes: u64 = whole.iter().map(|(src, _)| src.size).sum();
+    eprintln!(
+        "db: rebuild ({why}): {reused} reused, {appended} appended, {} parsed whole ({} MB)",
+        whole.len(),
+        whole_bytes >> 20
+    );
+    whole.sort_by_key(|(src, _)| std::cmp::Reverse(src.size));
+    for (src, how) in whole.iter().take(5) {
+        eprintln!(
+            "db:   {} MB, {}: {}",
+            src.size >> 20,
+            how.label(),
+            src.path.display()
+        );
+    }
+}
+
+fn finalize<S: Source + ?Sized>(built: BuiltCache, source: &S) -> LoadedCache {
     if let Some(path) = source.cache_path() {
         let _ = build::write_cache(&built, &path);
     }

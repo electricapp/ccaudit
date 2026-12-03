@@ -342,6 +342,33 @@ pub trait Source: Sync + Send {
     /// still reporting usage through `parse_session`.
     fn parse_messages(&self, path: &Path) -> Option<crate::parse::Session>;
 
+    /// [`Source::parse_messages`], plus where [`Source::parse_messages_tail`]
+    /// can pick the log back up once it grows. The default offers no
+    /// resume point, so the per-session cache reparses the whole log
+    /// whenever it changes.
+    fn parse_messages_resumable(
+        &self,
+        path: &Path,
+    ) -> Option<(crate::parse::Session, Option<Resume>)> {
+        self.parse_messages(path).map(|s| (s, None))
+    }
+
+    /// The messages appended to `path` since `prev`, a resume point from
+    /// [`Source::parse_messages_resumable`] or an earlier tail parse,
+    /// with where the next tail starts. The returned header fields cover
+    /// the tail alone.
+    ///
+    /// Folded onto the earlier parse, the result must equal a
+    /// `parse_messages_resumable` of the whole file. `None` (the
+    /// default) means "can't", and the caller reparses the whole log.
+    fn parse_messages_tail(
+        &self,
+        _path: &Path,
+        _prev: Resume,
+    ) -> Option<(crate::parse::Session, Option<Resume>)> {
+        None
+    }
+
     /// Bucket key grouping one session into a browser "project".
     ///
     /// The default is the file's parent directory, which is right for

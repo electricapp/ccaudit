@@ -2,6 +2,7 @@
 //
 // Runs only on cold-rebuild. The hot path doesn't touch this file.
 
+use super::load::LoadedCache;
 use super::schema::{
     Header, LINE_DUPLICATE, LINE_HAS_ID, LineEntry, MAGIC, ModelRate, PreAgg, RATE_SKIP,
     RATE_UNKNOWN, RESUMABLE, SessionEntry, SessionExt, VERSION,
@@ -92,8 +93,27 @@ pub fn resolved_from_stored(
 /// Build the cache buffers. `prior` holds rates the previous `.db`
 /// resolved under the same price tables, reused by model name — see
 /// [`ModelRates::build_with_prior`].
+/// A session for [`build`]: freshly parsed, or kept as the old cache
+/// holds it.
+pub enum Input {
+    Parsed(ParsedSession),
+    /// Row `idx` of the old cache, its log unchanged. Copied across as
+    /// rows: turning it back into a `ParsedSession` cost a `String` per
+    /// line for the model name, which `build` then hashed to intern
+    /// again — most of what a rebuild after one appended turn spent.
+    Kept {
+        idx: usize,
+        path_hash: u64,
+        mtime: u64,
+        size: u64,
+    },
+}
+
+/// Assemble the cache from `inputs`. `old` is the cache [`Input::Kept`]
+/// rows come from; they are skipped without it.
 pub fn build<S: Source + ?Sized>(
-    mut parsed: Vec<ParsedSession>,
+    mut inputs: Vec<Input>,
+    old: Option<&LoadedCache>,
     source: &S,
     prior: &FxHashMap<String, ResolvedRate>,
 ) -> BuiltCache {
@@ -137,95 +157,195 @@ pub fn build<S: Source + ?Sized>(
     // in live aggregation) can walk sessions chronologically without
     // re-sorting. `i64::MIN` pushes timestamp-less sessions to the front
     // where they incur minimal dedup cost.
-    parsed.sort_by_key(|p| p.started_at.map_or(i64::MIN, |t| t.timestamp()));
-    let total_lines: usize = parsed.iter().map(|p| p.lines.len()).sum();
+    let old_sessions = old.map_or(&[][..], LoadedCache::sessions);
+    let started = |input: &Input| match input {
+        Input::Parsed(p) => p.started_at.map_or(i64::MIN, |t| t.timestamp()),
+        Input::Kept { idx, .. } => old_sessions.get(*idx).map_or(i64::MIN, |s| s.started_ts),
+    };
+    inputs.sort_by_key(started);
+    let total_lines: usize = inputs
+        .iter()
+        .map(|input| match input {
+            Input::Parsed(p) => p.lines.len(),
+            Input::Kept { idx, .. } => old_sessions.get(*idx).map_or(0, |s| s.line_count as usize),
+        })
+        .sum();
     let mut lines: Vec<LineEntry> = Vec::with_capacity(total_lines);
-    let mut sessions: Vec<SessionEntry> = Vec::with_capacity(parsed.len());
-    let mut sessions_ext: Vec<SessionExt> = Vec::with_capacity(parsed.len());
+    let mut sessions: Vec<SessionEntry> = Vec::with_capacity(inputs.len());
+    let mut sessions_ext: Vec<SessionExt> = Vec::with_capacity(inputs.len());
     let mut strings: Vec<u8> = Vec::new();
     let mut ts_unix: Vec<i64> = Vec::with_capacity(total_lines);
 
-    for p in &parsed {
-        let line_start = lines.len() as u32;
-        // Bounds both the UTC `day` and the day derived from `ts_unix`,
-        // which is what a `--timezone` walk buckets by.
-        let max_day = p
-            .lines
-            .iter()
-            .zip(&p.ts_unix)
-            .map(|(l, &ts)| l.day.max(ts.div_euclid(86_400) as i32))
-            .max()
-            .unwrap_or(i32::MIN);
-        for l in &p.lines {
-            let model_id = l.model.as_deref().map_or(u16::MAX, &mut intern_model);
-            let (msg_id_hash, flags) = match l.msg_id_hash {
-                Some(h) => (h, LINE_HAS_ID),
-                None => (0, 0u16),
-            };
-            lines.push(LineEntry {
-                msg_id_hash,
-                day: l.day,
-                model_id,
-                flags,
-                input: l.input,
-                output: l.output,
-                cache_read: l.cache_read,
-                cache_create: l.cache_create,
-                cache_create_1h: l.cache_create_1h,
-                _pad: 0,
-            });
-        }
-        ts_unix.extend_from_slice(&p.ts_unix);
-
-        let session_model_id = p
-            .session_model
-            .as_deref()
-            .map_or(u16::MAX, &mut intern_model);
-        // u16::MAX marks "no project" (provider doesn't group sessions);
-        // reads in agg/report filter these out via cache.projects.get.
-        let project_id = p
-            .project_name
-            .as_deref()
-            .map_or(u16::MAX, &mut intern_project);
-
-        let dn_bytes = p.display_name.as_bytes();
+    // Old model / project ids → new, filled in as kept rows meet them:
+    // the same first-seen order the names would be interned in, so the
+    // tables come out as a rebuild from parsed sessions makes them.
+    let mut old_models: Vec<Option<u16>> = vec![None; old.map_or(0, |c| c.models.len())];
+    let mut old_projects: Vec<Option<u16>> = vec![None; old.map_or(0, |c| c.projects.len())];
+    let push_strings = |strings: &mut Vec<u8>, display_name: &str, session_id: &str| {
+        let dn_bytes = display_name.as_bytes();
         let dn_off = strings.len() as u32;
         let dn_len = dn_bytes.len().min(u16::MAX as usize) as u16;
         if let Some(slice) = dn_bytes.get(..dn_len as usize) {
             strings.extend_from_slice(slice);
         }
-
-        let sid_bytes = p.session_id.as_bytes();
+        let sid_bytes = session_id.as_bytes();
         let sid_off = strings.len() as u32;
         let sid_len = sid_bytes.len().min(u16::MAX as usize) as u16;
         if let Some(slice) = sid_bytes.get(..sid_len as usize) {
             strings.extend_from_slice(slice);
         }
+        (dn_off, dn_len, sid_off, sid_len)
+    };
 
-        sessions.push(SessionEntry {
-            path_hash: p.path_hash,
-            mtime: p.mtime,
-            size: p.size,
-            started_ts: p.started_at.map_or(i64::MIN, |t| t.timestamp()),
-            line_start,
-            line_count: (lines.len() as u32) - line_start,
-            session_model_id,
-            project_id,
-            max_day,
-        });
-        let (resume_flags, resume_offset, resume_tail_hash) = match p.resume {
-            Some(r) => (r.flags | RESUMABLE, r.offset, r.tail_hash),
-            None => (0, 0, 0),
-        };
-        sessions_ext.push(SessionExt {
-            display_name_off: dn_off,
-            session_id_off: sid_off,
-            display_name_len: dn_len,
-            session_id_len: sid_len,
-            resume_flags,
-            resume_offset,
-            resume_tail_hash,
-        });
+    for input in &inputs {
+        let line_start = lines.len() as u32;
+        match input {
+            Input::Parsed(p) => {
+                // Bounds both the UTC `day` and the day derived from
+                // `ts_unix`, which is what a `--timezone` walk buckets by.
+                let max_day = p
+                    .lines
+                    .iter()
+                    .zip(&p.ts_unix)
+                    .map(|(l, &ts)| l.day.max(ts.div_euclid(86_400) as i32))
+                    .max()
+                    .unwrap_or(i32::MIN);
+                for l in &p.lines {
+                    let model_id = l.model.as_deref().map_or(u16::MAX, &mut intern_model);
+                    let (msg_id_hash, flags) = match l.msg_id_hash {
+                        Some(h) => (h, LINE_HAS_ID),
+                        None => (0, 0u16),
+                    };
+                    lines.push(LineEntry {
+                        msg_id_hash,
+                        day: l.day,
+                        model_id,
+                        flags,
+                        input: l.input,
+                        output: l.output,
+                        cache_read: l.cache_read,
+                        cache_create: l.cache_create,
+                        cache_create_1h: l.cache_create_1h,
+                        _pad: 0,
+                    });
+                }
+                ts_unix.extend_from_slice(&p.ts_unix);
+
+                let session_model_id = p
+                    .session_model
+                    .as_deref()
+                    .map_or(u16::MAX, &mut intern_model);
+                // u16::MAX marks "no project" (provider doesn't group
+                // sessions); reads in agg/report filter these out via
+                // cache.projects.get.
+                let project_id = p
+                    .project_name
+                    .as_deref()
+                    .map_or(u16::MAX, &mut intern_project);
+                let (dn_off, dn_len, sid_off, sid_len) =
+                    push_strings(&mut strings, &p.display_name, &p.session_id);
+
+                sessions.push(SessionEntry {
+                    path_hash: p.path_hash,
+                    mtime: p.mtime,
+                    size: p.size,
+                    started_ts: p.started_at.map_or(i64::MIN, |t| t.timestamp()),
+                    line_start,
+                    line_count: (lines.len() as u32) - line_start,
+                    session_model_id,
+                    project_id,
+                    max_day,
+                });
+                let (resume_flags, resume_offset, resume_tail_hash) = match p.resume {
+                    Some(r) => (r.flags | RESUMABLE, r.offset, r.tail_hash),
+                    None => (0, 0, 0),
+                };
+                sessions_ext.push(SessionExt {
+                    display_name_off: dn_off,
+                    session_id_off: sid_off,
+                    display_name_len: dn_len,
+                    session_id_len: sid_len,
+                    resume_flags,
+                    resume_offset,
+                    resume_tail_hash,
+                });
+            }
+            &Input::Kept {
+                idx,
+                path_hash,
+                mtime,
+                size,
+            } => {
+                let Some(old) = old else { continue };
+                let (Some(s), Some(ext)) = (old.sessions().get(idx), old.sessions_ext().get(idx))
+                else {
+                    continue;
+                };
+                let range = s.line_start as usize..s.line_start as usize + s.line_count as usize;
+                let (Some(old_lines), Some(old_ts)) =
+                    (old.lines().get(range.clone()), old.ts_unix().get(range))
+                else {
+                    continue;
+                };
+                let mut remap_model = |id: u16| -> u16 {
+                    match old_models.get_mut(id as usize) {
+                        None => u16::MAX,
+                        Some(Some(new)) => *new,
+                        Some(slot) => {
+                            let new = old
+                                .models
+                                .get(id as usize)
+                                .map_or(u16::MAX, |m| intern_model(m));
+                            *slot = Some(new);
+                            new
+                        }
+                    }
+                };
+                for l in old_lines {
+                    let mut l = *l;
+                    l.model_id = remap_model(l.model_id);
+                    // Recomputed for every line below.
+                    l.flags &= !LINE_DUPLICATE;
+                    lines.push(l);
+                }
+                ts_unix.extend_from_slice(old_ts);
+
+                let session_model_id = remap_model(s.session_model_id);
+                let project_id = match old_projects.get_mut(s.project_id as usize) {
+                    None => u16::MAX,
+                    Some(Some(new)) => *new,
+                    Some(slot) => {
+                        let new = old
+                            .projects
+                            .get(s.project_id as usize)
+                            .map_or(u16::MAX, |p| intern_project(p));
+                        *slot = Some(new);
+                        new
+                    }
+                };
+                let (dn_off, dn_len, sid_off, sid_len) =
+                    push_strings(&mut strings, old.display_name(idx), old.session_id(idx));
+
+                sessions.push(SessionEntry {
+                    path_hash,
+                    mtime,
+                    size,
+                    started_ts: s.started_ts,
+                    line_start,
+                    line_count: (lines.len() as u32) - line_start,
+                    session_model_id,
+                    project_id,
+                    max_day: s.max_day,
+                });
+                sessions_ext.push(SessionExt {
+                    display_name_off: dn_off,
+                    session_id_off: sid_off,
+                    display_name_len: dn_len,
+                    session_id_len: sid_len,
+                    ..*ext
+                });
+            }
+        }
     }
 
     // Cross-session dedup: a message checkpointed into several sessions

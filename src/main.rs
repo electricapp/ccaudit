@@ -70,6 +70,17 @@ fn main() {
         opts.quiet,
     );
 
+    // clig.dev "be responsive": a run with GBs of logs to parse says so on
+    // stderr (never stdout — it must not enter a pipe) so it doesn't read
+    // as a hang. Only for a person at a terminal: not --quiet, and not the
+    // statusline Claude Code polls.
+    {
+        use std::io::IsTerminal as _;
+        cache::set_indexing_notice(
+            !opts.quiet && opts.cmd != cli::Cmd::Statusline && std::io::stderr().is_terminal(),
+        );
+    }
+
     // Resolve the color decision once and publish it to the report
     // layer. Order of precedence (clig.dev + NO_COLOR spec):
     //   1. explicit --no-color / --plain        → off
@@ -186,12 +197,6 @@ fn main() {
             let tprof = std::env::var_os("CCAUDIT_PROF").is_some();
             let t0 = std::time::Instant::now();
             let source = source::pick(opts.source);
-            // clig.dev "be responsive": the very first run on a machine
-            // pays the full parse (hundreds of ms on a large history). A
-            // one-line note on stderr (never stdout — it must not pollute
-            // a pipe) reassures the user it isn't hung. Skipped under
-            // --quiet and when the cache already exists.
-            maybe_announce_cache_build(source, &opts);
             // blocks --live re-renders on an interval until interrupted;
             // everything else renders once.
             if opts.cmd == cli::Cmd::Blocks && opts.blocks_live {
@@ -425,22 +430,6 @@ fn resolve_color(opts: &cli::Options) -> bool {
         }
     }
     std::io::stdout().is_terminal()
-}
-
-/// `clig.dev` "be responsive": on the very first run the cache file
-/// doesn't exist yet and the full parse can take a beat. Print a single
-/// reassuring line to stderr (never stdout — it must not enter a pipe),
-/// only when interactive and not `--quiet`.
-#[allow(clippy::print_stderr)]
-fn maybe_announce_cache_build(source: &dyn source::Source, opts: &cli::Options) {
-    use std::io::IsTerminal as _;
-    if opts.quiet || !std::io::stderr().is_terminal() {
-        return;
-    }
-    let missing = source.cache_path().map(|p| !p.exists()).unwrap_or(false);
-    if missing {
-        eprintln!("building cache (first run; subsequent runs are ~10 ms)…");
-    }
 }
 
 /// `blocks --live`: re-render the currently-active 5-hour block on a

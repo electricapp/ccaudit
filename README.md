@@ -169,16 +169,23 @@ ccaudit keeps two purpose-built caches under `~/.claude/ccaudit-cache/`. CLI rep
 │
 ├── codex.db                 ◄── same shape, per --source provider
 │
+├── claude-code.headers      ◄── every session's header in one file, so
+│                                a run with no changed logs reads one
+│                                file instead of a .meta per log
+│
 ├── <hash>.meta              ◄── per-session cache (TUI + web)
-└── <hash>.bin                   one pair per JSONL file —
-                                 full parsed Session struct, every
-                                 message, every tool call, postcard-encoded
-                                 (validated by mtime + size + version)
+└── <hash>.msgs                  one pair per JSONL file —
+                                 .meta: session header, mtime + size +
+                                 version, and where to resume parsing;
+                                 .msgs: every message and tool call,
+                                 postcard-encoded, one chunk per append
 ```
 
 **CLI** (`daily` / `monthly` / `session` / `blocks` / `statusline`) reads only `<source>.db` — no per-message data needed for token totals.
 
-**TUI** (`ccaudit tui`) reads only the per-session `.bin` files. On startup, `load_all_projects()` walks every JSONL; for each file it stat's `mtime + size`, hits the matching `.bin` if those match the meta, and postcard-deserializes straight into a `Session`. A miss triggers a reparse + cache rewrite for next time. Once everything is in memory, navigation, search, dashboard, scope filters — all in-memory, zero IO. Pressing `c` exec's `claude -r <id>` against the current session.
+**TUI** (`ccaudit tui`) reads the per-session headers at startup. `load_all_projects()` walks every JSONL; for each file it stat's `mtime + size`, and when those match the `.meta` it takes the header from there. A log that only grew (a live session) is extended: just the appended lines are parsed, their messages added to `.msgs` as one more chunk, and the header updated. Anything else is reparsed whole. Messages load from `.msgs` when a session is opened. Once everything is in memory, navigation, search, dashboard, scope filters — all in-memory, zero IO. Pressing `c` exec's `claude -r <id>` against the current session.
+
+Both caches catch up incrementally, so a run after a few new turns parses only those turns. A run that must parse a lot from scratch (the first one, or after a cache format change) says so on stderr — `indexing 490 session logs (8.6 GB)…` — and `CCAUDIT_PROF=1` prints why the aggregation cache rebuilt and which logs it parsed whole.
 
 **Web** (`ccaudit web`) reuses the same per-session cache for the parse step, then materializes the browser-side cache as static files under `~/.claude/ccaudit-web/`:
 

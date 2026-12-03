@@ -71,7 +71,7 @@ impl Source for ClaudeCode {
         // `load_all_projects`'s par_iter (which runs right after
         // `cache::load`) finds a hot cache and skips its own parse —
         // otherwise the cold path parses every file twice.
-        parse::save_session_to_cache(&src.path, &session);
+        parse::save_session_to_cache(&src.path, &session, resume);
         Some(to_parsed_session(&src.path, src, &session, resume))
     }
 
@@ -82,9 +82,9 @@ impl Source for ClaudeCode {
     // whole file — first-wins fields keep `prev`'s value when the resume
     // flags say it had one, last-wins `summary` takes the tail's.
     //
-    // The per-session cache is left stale on purpose: its `.msgs` blob
-    // holds every message, and rewriting it per append would cost what
-    // the tail parse saves. The browser re-parses on its next load.
+    // The per-session cache is left for `load_all_projects` to extend:
+    // `statusline` and the usage reports never read messages, so writing
+    // them here would be work nobody uses.
     fn parse_appended(&self, src: &SourceFile, mut prev: ParsedSession) -> Option<ParsedSession> {
         let flags = prev.resume?.flags;
         let (tail, tail_resume) = parse::parse_session_tail(&src.path, prev.resume?)?;
@@ -112,6 +112,14 @@ impl Source for ClaudeCode {
 
     fn parse_messages(&self, path: &Path) -> Option<Session> {
         parse::parse_session_allow_empty(path)
+    }
+
+    fn parse_messages_resumable(&self, path: &Path) -> Option<(Session, Option<Resume>)> {
+        parse::parse_session_resumable(path)
+    }
+
+    fn parse_messages_tail(&self, path: &Path, prev: Resume) -> Option<(Session, Option<Resume>)> {
+        parse::parse_session_tail(path, prev)
     }
 
     fn project_key(&self, path: &Path, _cwd: Option<&str>) -> String {

@@ -149,3 +149,117 @@ fn web_rebuilds_only_the_changed_session() {
         "only the edited session should rebuild, got:\n{err}"
     );
 }
+
+fn grow_lines() -> (Vec<String>, Vec<String>) {
+    let turn = |id: &str, ts: &str, text: &str| {
+        assistant_line(&AssistantLine {
+            msg_id: id,
+            model: "claude-opus-4-7",
+            iso_ts: ts,
+            input: 1000,
+            output: 2000,
+            cache_read: 0,
+            cache_create: 0,
+            text,
+        })
+    };
+    let head = vec![
+        summary_line("before"),
+        user_line("hello growunique", "2026-04-01T12:00:00.000Z"),
+        turn("msg_g1", "2026-04-01T12:00:01.000Z", "first reply"),
+    ];
+    let tail = vec![
+        user_line("and a second question", "2026-04-01T12:05:00.000Z"),
+        turn("msg_g2", "2026-04-01T12:05:01.000Z", "second reply"),
+        summary_line("after"),
+    ];
+    (head, tail)
+}
+
+/// `index.json`'s projects with each session's `file` dropped: that
+/// name hashes the log's absolute path, which differs between homes.
+fn projects_without_files(out: &Path) -> serde_json::Value {
+    let index = out.join("claude-code").join("index.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let mut projects = doc["projects"].take();
+    for p in projects.as_array_mut().unwrap() {
+        for s in p["sessions"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("file");
+        }
+    }
+    projects
+}
+
+fn as_strs(lines: &[String]) -> Vec<&str> {
+    lines.iter().map(String::as_str).collect()
+}
+
+#[test]
+fn web_extends_a_grown_log_to_what_a_cold_run_builds() {
+    let (head, tail) = grow_lines();
+    let h = Harness::new();
+    let path = h.write_jsonl("-Users-test-code-grow", "sess_grow", &as_strs(&head));
+    let out_dir = h.home.path().join("web-out");
+    let out_str = out_dir.to_str().unwrap();
+    require_success(&generate(&h, out_str), "web generate (cold)");
+
+    let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut log, (tail.join("\n") + "\n").as_bytes()).unwrap();
+    drop(log);
+
+    let grown = generate(&h, out_str);
+    require_success(&grown, "web generate (grown)");
+    let err = read_stderr(&grown);
+    assert!(
+        err.contains(
+            "db: rebuild (logs: 1 changed, 0 new, 0 gone): 0 reused, 1 appended, 0 parsed whole"
+        ),
+        "the usage cache should parse only the appended lines, got:\n{err}"
+    );
+    assert!(
+        err.contains("cache: 0 hits, 1 extended, 0 parsed whole"),
+        "the session cache should be extended, not rebuilt, got:\n{err}"
+    );
+    assert!(
+        err.contains("web: 0 cached, 0 rebuilt, 1 extended"),
+        "the web bundle should append to the session, not rebuild it, got:\n{err}"
+    );
+
+    let cold = Harness::new();
+    let all: Vec<String> = head.iter().chain(&tail).cloned().collect();
+    cold.write_jsonl("-Users-test-code-grow", "sess_grow", &as_strs(&all));
+    let cold_dir = cold.home.path().join("web-out");
+    require_success(
+        &generate(&cold, cold_dir.to_str().unwrap()),
+        "web generate (cold twin)",
+    );
+
+    assert_eq!(
+        projects_without_files(&out_dir),
+        projects_without_files(&cold_dir)
+    );
+    let grown_files = session_files(&out_dir);
+    let cold_files = session_files(&cold_dir);
+    assert_eq!(grown_files.len(), 1);
+    assert_eq!(
+        fs::read_to_string(&grown_files[0]).unwrap(),
+        fs::read_to_string(&cold_files[0]).unwrap(),
+        "the extended session's messages should match a whole-file parse"
+    );
+    let messages: serde_json::Value =
+        serde_json::from_slice(&fs::read(&grown_files[0]).unwrap()).unwrap();
+    assert_eq!(messages.as_array().unwrap().len(), 4);
+    // The title changed from "before" to "after": search must follow it,
+    // not keep both.
+    let search = |out: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(out.join("claude-code").join("search.json")).unwrap())
+            .unwrap()
+    };
+    assert_eq!(search(&out_dir), search(&cold_dir));
+    assert!(search(&out_dir)["w"].get("before").is_none());
+
+    // And the extended entry is fresh: the next run takes the hit path.
+    let again = generate(&h, out_str);
+    let err = read_stderr(&again);
+    assert!(err.contains("cache: 1 hits, 0 extended"), "{err}");
+}

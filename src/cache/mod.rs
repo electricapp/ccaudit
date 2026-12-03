@@ -5,6 +5,7 @@
 mod agg;
 mod build;
 mod load;
+mod notice;
 mod schema;
 mod union;
 
@@ -13,4 +14,5 @@ pub use agg::{
     SessionTotals, aggregate, per_session_totals, resolve_project_filter, week_start_day,
 };
 pub use load::{LoadedCache, load};
+pub use notice::{announce_indexing, set_indexing_notice};
 pub use union::{Merged, aggregate_all};
