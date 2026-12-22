@@ -185,41 +185,39 @@ fn cli_total_cost(h: &Harness, subcommand: &str) -> f64 {
         .expect("totals.cost_usd present")
 }
 
-// Sum cost across every session emitted by web's index.json (and pull the
-// daily-heatmap rollup at the same time so we can assert all three views).
-fn web_totals(h: &Harness) -> (f64, f64) {
+// Total cost of every usage row in the web bundle's index.json. The app
+// computes everything it shows from these rows.
+fn web_total(h: &Harness) -> f64 {
     let out_dir: PathBuf = h.home.path().join("web-out");
     let out = h.run(&["web", "--no-serve", "--out", out_dir.to_str().unwrap()]);
     require_success(&out, "ccaudit web --no-serve");
 
-    // The bundle holds one payload per provider; `sources.json` names the
-    // one `ccaudit web` opened with. Routing through the manifest (rather
-    // than hardcoding `claude-code/`) is what keeps this test honest if
-    // the default ever moves.
-    let man: Value = serde_json::from_slice(
-        &std::fs::read(out_dir.join("sources.json")).expect("read sources.json"),
-    )
-    .expect("valid manifest JSON");
+    // Routing through the manifest (rather than hardcoding `claude-code/`)
+    // keeps this honest if the default ever moves.
+    let read = |path: PathBuf| -> Value {
+        serde_json::from_slice(&std::fs::read(path).expect("read JSON")).expect("valid JSON")
+    };
+    let man = read(out_dir.join("sources.json"));
     let default_src = man["default"].as_str().expect("manifest names a default");
-    let index_path = out_dir.join(default_src).join("index.json");
-    let body = std::fs::read(&index_path).expect("read index.json");
-    let doc: Value = serde_json::from_slice(&body).expect("valid JSON");
+    let doc = read(out_dir.join(default_src).join("index.json"));
 
-    let projects = doc["projects"].as_array().expect("projects array");
-    let sessions_sum: f64 = projects
+    let rows = |s: &Value| s["usage"].as_array().expect("usage rows").clone();
+    doc["projects"]
+        .as_array()
+        .expect("projects array")
         .iter()
         .flat_map(|p| p["sessions"].as_array().expect("sessions array"))
-        .map(|s| s["cost"].as_f64().unwrap_or(0.0))
-        .sum();
-
-    // Daily rollup column index 7 = cost (see web::DailyRow tuple shape).
-    let daily_rows = doc["daily"]["rows"].as_array().expect("daily rows");
-    let daily_sum: f64 = daily_rows
-        .iter()
-        .map(|r| r[7].as_f64().unwrap_or(0.0))
-        .sum();
-
-    (sessions_sum, daily_sum)
+        .flat_map(rows)
+        .flat_map(|r| {
+            r.as_array()
+                .expect("row")
+                .iter()
+                .skip(6)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .map(|cost| cost.as_f64().expect("cost"))
+        .sum()
 }
 
 #[test]
@@ -231,14 +229,13 @@ fn cli_daily_session_and_web_all_agree_on_total_cost() {
     let cli_daily = cli_total_cost(&h, "daily");
     // 2. CLI session
     let cli_session = cli_total_cost(&h, "session");
-    // 3. Web sessions sum + 4. Web daily rollup
-    let (web_sessions, web_daily) = web_totals(&h);
+    // 3. Web usage rows
+    let web = web_total(&h);
 
     let totals = [
         ("cli daily", cli_daily),
         ("cli session", cli_session),
-        ("web sessions", web_sessions),
-        ("web daily", web_daily),
+        ("web", web),
     ];
 
     let baseline = cli_daily;
@@ -276,9 +273,8 @@ fn empty_corpus_yields_zero_totals_in_every_view() {
     let h = Harness::new();
     assert!(cli_total_cost(&h, "daily").abs() < f64::EPSILON);
     assert!(cli_total_cost(&h, "session").abs() < f64::EPSILON);
-    let (web_sessions, web_daily) = web_totals(&h);
-    assert!(web_sessions.abs() < f64::EPSILON);
-    assert!(web_daily.abs() < f64::EPSILON);
+    let web = web_total(&h);
+    assert!(web.abs() < f64::EPSILON);
 }
 
 #[test]
@@ -301,15 +297,11 @@ fn single_message_session_agrees_across_views() {
 
     let cli_daily = cli_total_cost(&h, "daily");
     let cli_session = cli_total_cost(&h, "session");
-    let (web_sessions, web_daily) = web_totals(&h);
+    let web = web_total(&h);
 
     let baseline = cli_daily;
     assert!(baseline > 0.0, "tiny corpus produced $0");
-    for (name, val) in [
-        ("cli session", cli_session),
-        ("web sessions", web_sessions),
-        ("web daily", web_daily),
-    ] {
+    for (name, val) in [("cli session", cli_session), ("web", web)] {
         assert!(
             (val - baseline).abs() < 0.005,
             "{name} ${val:.4} ≠ baseline ${baseline:.4}",
@@ -350,9 +342,8 @@ fn all_synthetic_session_yields_zero() {
 
     assert!(cli_total_cost(&h, "daily").abs() < f64::EPSILON);
     assert!(cli_total_cost(&h, "session").abs() < f64::EPSILON);
-    let (web_sessions, web_daily) = web_totals(&h);
-    assert!(web_sessions.abs() < f64::EPSILON);
-    assert!(web_daily.abs() < f64::EPSILON);
+    let web = web_total(&h);
+    assert!(web.abs() < f64::EPSILON);
 }
 
 // ── Token accounting: unmodeled tools + id-less multi-part lines ──
@@ -500,8 +491,7 @@ fn very_long_content_doesnt_break_parser() {
     );
 
     let cli = cli_total_cost(&h, "daily");
-    let (web_sessions, web_daily) = web_totals(&h);
+    let web = web_total(&h);
     assert!(cli > 0.0);
-    assert!((cli - web_sessions).abs() < 0.005);
-    assert!((cli - web_daily).abs() < 0.005);
+    assert!((cli - web).abs() < 0.005);
 }
