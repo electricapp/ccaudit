@@ -4,6 +4,8 @@ use crate::report::fmt::{format_cost, format_datetime, format_datetime_short, fo
 use crate::search::Searcher;
 use crate::source::Source;
 use crate::style::{self, fg};
+use crate::tz::Zone;
+use crate::usage::Usage;
 use chrono::{DateTime, Utc};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -60,10 +62,10 @@ const fn to_key(k: event::KeyEvent) -> Option<Key> {
 /// and `main.rs` runs the action after terminal teardown, so the new
 /// process inherits a clean stdio.
 pub enum PostAction {
-    /// Resume `id` in Claude Code from `cwd` — `claude -r` resolves against
-    /// the project derived from the current directory.
+    /// Run `argv`, which reopens a session, in the directory the session
+    /// ran in: `claude -r` only finds conversations of the project there.
     Resume {
-        id: String,
+        argv: Vec<String>,
         cwd: Option<String>,
     },
     OpenWeb,
@@ -261,7 +263,7 @@ struct Dashboard {
 }
 
 impl Dashboard {
-    fn new(projects: &[Project], scope: Scope) -> Self {
+    fn new(projects: &[Project], scope: Scope, zone: &Zone) -> Self {
         let (name, mut rows): (&str, Vec<(&Project, &Session)>) = match scope {
             Scope::All => (
                 "all projects",
@@ -280,10 +282,19 @@ impl Dashboard {
                 (s.display_name(), vec![(p, s)])
             }
         };
-        let cost = rows.iter().map(|(_, s)| s.cost).sum();
-        let total = |column: fn(&Session) -> u64| {
-            format_number(rows.iter().map(|(_, s)| column(s)).sum::<u64>())
-        };
+        let mut total = Usage::default();
+        let mut messages = 0;
+        let mut by_model: FxHashMap<&str, (u64, Usage)> = FxHashMap::default();
+        for (_, s) in &rows {
+            total += s.usage;
+            messages += u64::from(s.msg_count);
+            for m in &s.by_model {
+                let (sessions, usage) = by_model.entry(&m.model).or_default();
+                *sessions += 1;
+                *usage += m.usage;
+            }
+        }
+        let cost = total.cost.total();
         let project_count = match scope {
             Scope::All => projects.len(),
             Scope::Project(_) | Scope::Session(..) => 1,
@@ -294,53 +305,55 @@ impl Dashboard {
             Line::default(),
             stat_line([
                 ("Sessions", format_number(rows.len() as u64)),
-                ("Messages", total(|s| u64::from(s.msg_count))),
+                ("Messages", format_number(messages)),
                 ("Projects", format_number(project_count as u64)),
                 ("Cost", format_cost(cost)),
             ]),
             Line::default(),
             stat_line([
-                ("Input", total(|s| s.total_input_tokens)),
-                ("Output", total(|s| s.total_output_tokens)),
-                ("Cache-W", total(|s| s.total_cache_create)),
-                ("Cache-R", total(|s| s.total_cache_read)),
+                ("Input", format_number(total.tokens.input)),
+                ("Output", format_number(total.tokens.output)),
+                ("Cache-W", format_number(total.tokens.cache_write)),
+                ("Cache-R", format_number(total.tokens.cache_read)),
             ]),
         ];
 
         if matches!(scope, Scope::All) {
             let mut by_cost: Vec<&Project> = projects.iter().collect();
             by_cost.sort_by(|a, b| b.total_cost.total_cmp(&a.total_cost));
-            push_section(&mut lines, "BY PROJECT", "project");
-            lines.extend(by_cost.into_iter().map(|p| Row::from(p).line()));
+            push_section(&mut lines, "BY PROJECT", header_line("project"));
+            lines.extend(by_cost.into_iter().map(|p| Row::from(p).line(zone)));
         }
 
-        let mut by_model: FxHashMap<&str, Row> = FxHashMap::default();
-        for (_, s) in &rows {
-            let name = s.model.as_deref().unwrap_or("unknown");
-            let session = Row::from(*s);
-            let row = by_model.entry(name).or_default();
-            row.name = Cow::Borrowed(name);
-            row.date = row.date.max(session.date);
-            *row.sessions.get_or_insert(0) += 1;
-            row.messages += session.messages;
-            row.tokens += session.tokens;
-            row.cost += session.cost;
-            row.dur_ms += session.dur_ms;
-        }
-        let mut by_model: Vec<Row> = by_model.into_values().collect();
+        let mut by_model: Vec<Row> = by_model
+            .into_iter()
+            .map(|(model, (sessions, usage))| Row {
+                name: Cow::Borrowed(model_name(model)),
+                date: DateTime::from_timestamp(usage.last_ts, 0),
+                sessions: Some(sessions),
+                count: usage.calls,
+                tokens: usage.tokens.total(),
+                cost: usage.cost.total(),
+                dur_ms: 0,
+            })
+            .collect();
         by_model.sort_by(|a, b| b.cost.total_cmp(&a.cost));
-        push_section(&mut lines, "BY MODEL", "model");
-        lines.extend(by_model.iter().map(Row::line));
+        push_section(&mut lines, "BY MODEL", model_header_line());
+        lines.extend(by_model.iter().map(|row| row.line(zone)));
 
         if !matches!(scope, Scope::Session(..)) {
-            rows.sort_by(|a, b| b.1.cost.total_cmp(&a.1.cost));
-            push_section(&mut lines, "BY SESSION (top by cost)", "session");
+            rows.sort_by(|a, b| b.1.usage.cost.total().total_cmp(&a.1.usage.cost.total()));
+            push_section(
+                &mut lines,
+                "BY SESSION (top by cost)",
+                header_line("session"),
+            );
             lines.extend(rows.iter().take(TOP_SESSIONS).map(|(p, s)| {
                 let mut row = Row::from(*s);
                 if matches!(scope, Scope::All) {
                     row.name = Cow::Owned(format!("{} / {}", p.name, row.name));
                 }
-                row.line()
+                row.line(zone)
             }));
         }
 
@@ -383,6 +396,8 @@ pub struct App {
     /// Provider whose logs are on screen, so a session opened from the
     /// list is read by the same parser that built the list.
     source: &'static dyn Source,
+    /// The clock dates are shown on.
+    zone: Zone,
     /// Resolved bindings, config `[keys]` applied over the defaults.
     keys: Keymap,
     /// `[keys]` entries that can't take effect; the first is shown in the
@@ -406,6 +421,7 @@ impl App {
         mut projects: Vec<Project>,
         source: &'static dyn Source,
         key_overrides: &BTreeMap<String, String>,
+        zone: Zone,
     ) -> Self {
         // Titles are drawn on every frame, so they are cleaned once here.
         for p in &mut projects {
@@ -418,6 +434,7 @@ impl App {
         let (keys, warnings) = Keymap::new(key_overrides);
         Self {
             source,
+            zone,
             keys,
             warnings,
             searcher: Searcher::new(),
@@ -572,7 +589,11 @@ impl App {
             Act::Dashboard => {
                 self.dashboard = match self.dashboard {
                     Some(_) => None,
-                    None => Some(Dashboard::new(&self.projects, self.view.scope())),
+                    None => Some(Dashboard::new(
+                        &self.projects,
+                        self.view.scope(),
+                        &self.zone,
+                    )),
                 }
             }
             Act::Detail => {
@@ -581,13 +602,8 @@ impl App {
                 }
             }
             Act::Resume => {
-                if let Some(session) = self.current_session() {
-                    let id = crate::source::claude_code::resume_target_of(&session.file_path)
-                        .unwrap_or_else(|| session.id.clone());
-                    let cwd = session.cwd.clone();
-                    self.post_action = Some(PostAction::Resume { id, cwd });
-                    self.quit = true;
-                }
+                self.post_action = self.resume();
+                self.quit = self.post_action.is_some();
             }
             Act::Web => {
                 self.post_action = Some(PostAction::OpenWeb);
@@ -683,7 +699,7 @@ impl App {
         self.project_list
             .filter(&mut self.searcher, names, String::clear);
         if self.dashboard.is_some() {
-            self.dashboard = Some(Dashboard::new(&self.projects, Scope::All));
+            self.dashboard = Some(Dashboard::new(&self.projects, Scope::All, &self.zone));
         }
     }
 
@@ -696,6 +712,15 @@ impl App {
             View::Messages { pi, si, .. } => (pi, si),
         };
         Some(&self.projects[pi].sessions[si])
+    }
+
+    /// How to reopen the current session, if its provider can.
+    fn resume(&self) -> Option<PostAction> {
+        let session = self.current_session()?;
+        Some(PostAction::Resume {
+            argv: self.source.resume_command(session)?,
+            cwd: session.cwd.clone(),
+        })
     }
 
     fn render(&mut self, f: &mut Frame) {
@@ -735,12 +760,12 @@ impl App {
         let list = if let Some(sessions) = sessions {
             f.render_widget(header_line("session"), header);
             self.session_list
-                .render(f, rows, |i| Row::from(&sessions[i]).line());
+                .render(f, rows, |i| Row::from(&sessions[i]).line(&self.zone));
             &self.session_list
         } else {
             f.render_widget(header_line("project"), header);
             self.project_list
-                .render(f, rows, |i| Row::from(&self.projects[i]).line());
+                .render(f, rows, |i| Row::from(&self.projects[i]).line(&self.zone));
             &self.project_list
         };
         if searching {
@@ -761,7 +786,7 @@ impl App {
         let label = |text: &'static str| Span::styled(text, dim);
         let value = |text: String| Span::styled(text, fg(style::FG));
         let date = |at: Option<DateTime<Utc>>| {
-            let at = at.map_or_else(|| "?".to_string(), format_datetime);
+            let at = at.map_or_else(|| "?".to_string(), |at| format_datetime(at, &self.zone));
             value(format!("{at:<18}"))
         };
         let count = |n: u64| value(format!("{:<10}", format_number(n)));
@@ -778,19 +803,19 @@ impl App {
                 label("ended "),
                 date(s.ended_at),
                 label("model "),
-                value(s.model.as_deref().unwrap_or("?").to_string()),
+                value(model_names(s)),
             ]),
             Line::from(vec![
                 label("  in "),
-                count(s.total_input_tokens),
+                count(s.usage.tokens.input),
                 label("out "),
-                count(s.total_output_tokens),
+                count(s.usage.tokens.output),
                 label("cache-w "),
-                count(s.total_cache_create),
+                count(s.usage.tokens.cache_write),
                 label("cache-r "),
-                count(s.total_cache_read),
+                count(s.usage.tokens.cache_read),
                 label("cost "),
-                Span::styled(format_cost(s.cost), fg(style::GREEN)),
+                Span::styled(format_cost(s.usage.cost.total()), fg(style::GREEN)),
             ]),
             Line::from(vec![
                 label("  first "),
@@ -848,7 +873,6 @@ impl App {
                     hint(Act::Search, "search"),
                     "enter view".to_string(),
                     hint(Act::Detail, "detail"),
-                    hint(Act::Resume, "resume"),
                     "esc back".to_string(),
                 ]);
                 let p = &self.projects[*pi];
@@ -861,22 +885,21 @@ impl App {
                 )
             }
             (None, View::Messages { pi, si, .. }) => {
-                hints.extend([
-                    "PgDn/PgUp page".to_string(),
-                    hint(Act::Resume, "resume"),
-                    "esc back".to_string(),
-                ]);
+                hints.extend(["PgDn/PgUp page".to_string(), "esc back".to_string()]);
                 let s = &self.projects[*pi].sessions[*si];
                 format!(
                     " {} msgs | {} | {}",
                     format_number(u64::from(s.msg_count)),
-                    s.model.as_deref().unwrap_or("?"),
-                    format_cost(s.cost),
+                    model_names(s),
+                    format_cost(s.usage.cost.total()),
                 )
             }
         };
         if let Some(warning) = self.warnings.first() {
             left = format!("{left} | config: {warning}");
+        }
+        if self.resume().is_some() {
+            hints.push(hint(Act::Resume, "resume"));
         }
         hints.push(hint(Act::Help, "keys "));
         let right = hints.join(" | ");
@@ -1023,16 +1046,31 @@ fn format_duration(ms: u64) -> String {
     }
 }
 
+const fn model_name(display_name: &str) -> &str {
+    if display_name.is_empty() {
+        "unknown"
+    } else {
+        display_name
+    }
+}
+
+/// The models a session called, largest cost first.
+fn model_names(s: &Session) -> String {
+    let names: Vec<&str> = s.by_model.iter().map(|m| model_name(&m.model)).collect();
+    names.join(", ")
+}
+
 /// A row of any table: the two lists and each dashboard section.
-#[derive(Default)]
 struct Row<'a> {
     name: Cow<'a, str>,
     date: Option<DateTime<Utc>>,
     /// `None` where the row is itself a session.
     sessions: Option<u64>,
-    messages: u64,
+    /// Messages, or calls where the row is a model.
+    count: u64,
     tokens: u64,
     cost: f64,
+    /// 0 leaves the cell empty.
     dur_ms: u64,
 }
 
@@ -1042,7 +1080,7 @@ impl<'a> From<&'a Project> for Row<'a> {
             name: Cow::Borrowed(&p.name),
             date: p.last_active,
             sessions: Some(p.sessions.len() as u64),
-            messages: p.total_msgs,
+            count: p.total_msgs,
             tokens: p.total_tokens,
             cost: p.total_cost,
             dur_ms: p.total_dur_ms,
@@ -1056,21 +1094,22 @@ impl<'a> From<&'a Session> for Row<'a> {
             name: Cow::Borrowed(s.display_name()),
             date: s.started_at,
             sessions: None,
-            messages: u64::from(s.msg_count),
-            tokens: s.total_tokens(),
-            cost: s.cost,
+            count: u64::from(s.msg_count),
+            tokens: s.usage.tokens.total(),
+            cost: s.usage.cost.total(),
             dur_ms: duration_ms(s),
         }
     }
 }
 
 impl Row<'_> {
-    fn line(&self) -> Line<'static> {
+    fn line(&self, zone: &Zone) -> Line<'static> {
+        let date = self.date.map(|at| format_datetime_short(at, zone));
         let cells = [
-            &self.date.map_or_else(|| "?".into(), format_datetime_short),
+            date.as_deref().unwrap_or("?"),
             &*self.name,
             &self.sessions.map_or_else(|| "—".into(), format_number),
-            &format_number(self.messages),
+            &format_number(self.count),
             &format_number(self.tokens),
             &format_cost(self.cost),
             &format_duration(self.dur_ms),
@@ -1084,6 +1123,13 @@ fn header_line(name: &str) -> Line<'static> {
     let cells = [
         "date", name, "sessions", "messages", "tokens", "cost", "duration",
     ];
+    table_line(cells, dim, dim)
+}
+
+/// A session's messages and duration don't divide between its models.
+fn model_header_line() -> Line<'static> {
+    let dim = fg(style::FG3);
+    let cells = ["date", "model", "sessions", "calls", "tokens", "cost", ""];
     table_line(cells, dim, dim)
 }
 
@@ -1105,8 +1151,7 @@ fn table_line(cells: [&str; 7], name_style: Style, cost_style: Style) -> Line<'s
 }
 
 /// Rule, title and column header above a dashboard table.
-fn push_section(lines: &mut Vec<Line<'static>>, title: &str, name: &str) {
-    let header = header_line(name);
+fn push_section(lines: &mut Vec<Line<'static>>, title: &str, header: Line<'static>) {
     lines.extend([
         Line::default(),
         Line::styled("─".repeat(header.width()), fg(style::FG3)),
@@ -1201,6 +1246,7 @@ fn render_palette(f: &mut Frame, palette: &Palette, rows: &[(Key, &'static str, 
 mod tests {
     use super::*;
     use crate::source::SourceKind;
+    use crate::usage::{Cost, ModelUsage};
     use chrono::TimeZone as _;
     use crossterm::event::KeyEvent;
     use ratatui::Terminal;
@@ -1224,6 +1270,18 @@ mod tests {
         }
     }
 
+    /// One call that cost `dollars`, all of it output.
+    fn call(dollars: f64) -> Usage {
+        Usage {
+            cost: Cost {
+                output: dollars,
+                ..Cost::default()
+            },
+            calls: 1,
+            ..Usage::default()
+        }
+    }
+
     /// A $1 session that opens without touching the disk.
     fn session(title: &str) -> Session {
         Session {
@@ -1231,7 +1289,7 @@ mod tests {
             first_user_msg: Some(title.into()),
             msg_count: 1,
             messages: vec![message(MessageKind::User, "hello", None)],
-            cost: 1.0,
+            usage: call(1.0),
             ..Session::default()
         }
     }
@@ -1239,7 +1297,7 @@ mod tests {
     fn project(name: &str, sessions: Vec<Session>) -> Project {
         Project {
             name: name.into(),
-            total_cost: sessions.iter().map(|s| s.cost).sum(),
+            total_cost: sessions.iter().map(|s| s.usage.cost.total()).sum(),
             sessions,
             total_tokens: 0,
             last_active: None,
@@ -1253,7 +1311,8 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
-        App::new(projects, crate::source::pick(SourceKind::default()), &map)
+        let source = crate::source::pick(SourceKind::default());
+        App::new(projects, source, &map, Zone::default())
     }
 
     /// Projects `alpha` (sessions `auth bug`, `zebra`), `beta` and `gamma`.
@@ -1419,8 +1478,62 @@ mod tests {
 
     #[test]
     fn headers_sit_over_their_columns() {
-        let row = Row::from(&session("one")).line();
+        let row = Row::from(&session("one")).line(&Zone::default());
         assert_eq!(header_line("session").width(), row.width());
+        assert_eq!(model_header_line().width(), row.width());
+    }
+
+    #[test]
+    fn each_model_is_charged_its_own_calls() {
+        let share = |model: &str, dollars| ModelUsage {
+            model: model.into(),
+            usage: call(dollars),
+        };
+        let mixed = Session {
+            by_model: vec![share("opus-4-5", 5.0), share("haiku-4-5", 0.25)],
+            ..session("mixed")
+        };
+        let other = Session {
+            by_model: vec![share("opus-4-5", 2.0)],
+            ..session("other")
+        };
+        let mut a = app_with(vec![project("p", vec![mixed, other])], &[]);
+        keys(&mut a, "d");
+        let rows = draw(&mut a, 160, 50);
+        let row = |name: &str| {
+            let row = rows.iter().find(|r| r.contains(name)).unwrap();
+            row.split_whitespace().map(String::from).collect::<Vec<_>>()
+        };
+        assert!(row("opus-4-5").ends_with(&["2", "2", "0", "$7.00"].map(String::from)));
+        assert!(row("haiku-4-5").ends_with(&["1", "1", "0", "$0.25"].map(String::from)));
+    }
+
+    #[test]
+    fn dates_are_on_the_users_clock() {
+        let at = Utc.with_ymd_and_hms(2026, 1, 1, 3, 0, 0).unwrap();
+        let mut s = session("s");
+        s.started_at = Some(at);
+        let mut a = app_with(vec![project("p", vec![s])], &[]);
+        a.zone = Zone::fixed(-8 * 3600);
+        keys(&mut a, "\n");
+        assert!(shows(&mut a, "12/31 19:00"));
+        press(&mut a, KeyCode::Tab);
+        assert!(shows(&mut a, "started 2025-12-31 19:00"));
+    }
+
+    #[test]
+    fn resume_runs_the_provider_s_own_command() {
+        let mut a = app(&[]);
+        a.source = crate::source::pick(SourceKind::Codex);
+        assert!(!shows(&mut a, "c resume"), "no session is selected");
+        keys(&mut a, "\n");
+        assert!(shows(&mut a, "c resume"));
+        keys(&mut a, "c");
+        assert!(a.quit);
+        assert!(matches!(
+            &a.post_action,
+            Some(PostAction::Resume { argv, .. }) if *argv == ["codex", "resume", "auth bug"]
+        ));
     }
 
     #[test]

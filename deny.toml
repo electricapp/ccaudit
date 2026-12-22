@@ -20,7 +20,7 @@ allow = [
   "ISC",
   "Unicode-3.0",
   "Unicode-DFS-2016",
-  # nucleo-matcher (TUI fuzzy search) and option-ext (via dirs) are
+  # nucleo-matcher (TUI title search) and option-ext (via dirs) are
   # MPL-2.0 — weak, file-level copyleft. We link them unmodified, which
   # carries no source-disclosure obligation.
   "MPL-2.0",
