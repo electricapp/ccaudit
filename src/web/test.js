@@ -55,6 +55,17 @@
     });
   });
 
+  // ── uniqueSlugs ──
+  suite('uniqueSlugs', () => {
+    it('leaves distinct names alone', () => eq(uniqueSlugs(['a/b', 'c']), ['a-b', 'c']));
+    it('numbers every collision, not just the first', () =>
+      eq(uniqueSlugs(['a.b', 'a-b', 'a_b', 'a b']), ['a-b', 'a-b-2', 'a-b-3', 'a-b-4']));
+    it('skips a suffix another name already owns', () =>
+      eq(uniqueSlugs(['a-2', 'a', 'a!']), ['a-2', 'a', 'a-3']));
+    it('names with nothing to slugify get their position', () =>
+      eq(uniqueSlugs(['日本', 'a', '中国']), ['p0', 'a', 'p2']));
+  });
+
   // ── ft (thousands separator) ──
   suite('ft — thousand separators', () => {
     it('small numbers are unchanged', () => eq(ft(0), '0'));
@@ -193,15 +204,55 @@
     });
   });
 
-  // ── hl (search highlight) ──
-  suite('hl — search highlight', () => {
-    it('no query returns escaped text', () => eq(hl('<b>', ''), '&lt;b&gt;'));
-    it('wraps first hit in span', () =>
-      eq(hl('hello world', 'world'), 'hello <span class="hl">world</span>'));
-    it('wraps multiple hits', () =>
-      eq(hl('foo foo', 'foo'), '<span class="hl">foo</span> <span class="hl">foo</span>'));
-    it('escapes around hits', () =>
-      eq(hl('<x>foo</x>', 'foo'), '&lt;x&gt;<span class="hl">foo</span>&lt;/x&gt;'));
+  // ── matcher + hl (search highlight) ──
+  suite('matcher + hl — search highlight', () => {
+    const mark = (t, ...needles) => hl(t, matcher(needles));
+    const hit = (t) => '<span class="hl">' + t + '</span>';
+    it('no needles, no pattern', () => {
+      eq(matcher([]), null);
+      eq(matcher(['']), null);
+      eq(mark('<b>', ''), '&lt;b&gt;');
+    });
+    it('wraps every hit, any case', () =>
+      eq(mark('Foo foo', 'foo'), hit('Foo') + ' ' + hit('foo')));
+    it('wraps hits of any needle', () =>
+      eq(
+        mark('the cache, the invoice', 'invoice', 'cache'),
+        'the ' + hit('cache') + ', the ' + hit('invoice')
+      ));
+    it('needles are literal text', () =>
+      eq(mark('a.b axb (c)', 'a.b', '(c)'), hit('a.b') + ' axb ' + hit('(c)')));
+    it('escapes around and inside hits', () =>
+      eq(mark('<x>f&o</x>', 'f&o'), '&lt;x&gt;' + hit('f&amp;o') + '&lt;/x&gt;'));
+    it('keeps its place after letters whose lowercase is longer', () =>
+      eq(mark('İİ foo', 'foo'), 'İİ ' + hit('foo')));
+    it('search() answers the same every time', () => {
+      const re = matcher(['a']);
+      eq(['ba'.search(re), 'ba'.search(re), 'b'.search(re)], [1, 1, -1]);
+    });
+  });
+
+  // ── hlCode (fenced code) ──
+  suite('hlCode — fenced code', () => {
+    it('escapes text outside a fence', () => eq(hlCode('a < b'), 'a &lt; b'));
+    it('marks comments, strings, numbers and keywords', () =>
+      eq(
+        hlCode('x ```js\nlet a = 1; // "n"\nf(\'<\')\n``` y'),
+        'x <pre class="code"><code><span class="kw">let</span> a = <span class="nm">1</span>; ' +
+          '<span class="cm">// &quot;n&quot;</span>\nf(<span class="st">&#39;&lt;&#39;</span>)\n</code></pre> y'
+      ));
+    it('uses # comments where the language does', () =>
+      eq(
+        hlCode('```python\n# hi\n```'),
+        '<pre class="code"><code><span class="cm"># hi</span>\n</code></pre>'
+      ));
+    it('an open string runs to the end of the block', () =>
+      eq(
+        hlCode("```sh\n'a\\'b\n```"),
+        '<pre class="code"><code><span class="st">&#39;a\\&#39;b\n</span></code></pre>'
+      ));
+    it('a language named after an Object method is just unknown', () =>
+      eq(hlCode('```constructor(x)```'), '<pre class="code"><code>(x)</code></pre>'));
   });
 
   // ── tokenize (shared contract with src/web.rs `tokenize_into`) ──
@@ -250,6 +301,43 @@
       const hit = [];
       for (let i = start; i < a.length && a[i].startsWith('b'); i++) hit.push(a[i]);
       eq(hit.join(','), 'bat,bee');
+    });
+  });
+
+  // ── searchIndex ──
+  suite('searchIndex', () => {
+    const postings = {
+      404: [2],
+      app: [0],
+      apple: [0, 1],
+      'd50e7c15-1111-4222-8333-444444444444': [2],
+      pie: [1, 2],
+    };
+    const words = Object.keys(postings).sort();
+    const find = (q) => [...searchIndex(words, postings, q)].sort();
+    it('the last word matches as a prefix, even when it is a word itself', () => {
+      eq(find('appl'), [0, 1]);
+      eq(find('app'), [0, 1]);
+    });
+    it('every word must match', () => {
+      eq(find('apple pie'), [1]);
+      eq(find('pie app'), [1]);
+      eq(find('app pie'), []);
+      eq(find('zzz pie'), []);
+    });
+    it('a last word too short to index waits', () => eq(find('apple pi'), [0, 1]));
+    it('is case- and punctuation-insensitive', () => eq(find(' Apple, PIE! '), [1]));
+    it('finds a session by all or the start of its id', () => {
+      eq(find('d50e7c15-1111-4222-8333-444444444444'), [2]);
+      eq(find('D50E7C15-11'), [2]);
+    });
+    it('an Object method is not a word', () => {
+      eq(find('constructor'), []);
+      eq(find('constructor pie'), []);
+    });
+    it('nothing to look for finds nothing', () => {
+      eq(find(''), []);
+      eq(find(' ?! '), []);
     });
   });
 

@@ -7,7 +7,7 @@
 //
 // Anything in this file MUST be:
 //   - Deterministic (no Date.now()/Math.random() dependence unless passed in)
-//   - Dependency-free (no references to IDX, view, dateFrom, cache, etc.)
+//   - Dependency-free (no references to data, view, dateFrom, etc.)
 //   - Side-effect-free
 // If a function grows a runtime-state dependency, move it out of this file.
 
@@ -20,6 +20,19 @@ function slugify(s) {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
+}
+
+// One distinct slug per name, in order. Names that slugify alike get a
+// numeric suffix, so every slug names exactly one project.
+function uniqueSlugs(names) {
+  const taken = new Set();
+  return names.map((name, i) => {
+    const base = slugify(name) || 'p' + i;
+    let slug = base;
+    for (let n = 2; taken.has(slug); n++) slug = base + '-' + n;
+    taken.add(slug);
+    return slug;
+  });
 }
 
 // Insert underscore thousands separator — matches the TUI/CLI formatter.
@@ -58,6 +71,32 @@ function lowerBound(arr, x) {
     else hi = mid;
   }
   return lo;
+}
+
+// Sessions matching `query`, as a Set of positions in index.json order.
+// `postings` maps each indexed word to such positions; `words` is its keys,
+// sorted. Every term must match. The last one matches as a prefix, because
+// it may still be being typed. The index holds session ids whole, so a
+// query that starts one matches before being split at its dashes.
+function searchIndex(words, postings, query) {
+  const startingWith = (prefix) => {
+    const hits = new Set();
+    for (let i = lowerBound(words, prefix); i < words.length && words[i].startsWith(prefix); i++)
+      for (const at of postings[words[i]]) hits.add(at);
+    return hits;
+  };
+  const whole = query.trim().toLowerCase();
+  if (!whole) return new Set();
+  const direct = startingWith(whole);
+  if (direct.size) return direct;
+  const terms = tokenize(query);
+  if (!terms.length) return new Set();
+  const hits = startingWith(terms.pop());
+  for (const term of terms) {
+    const has = new Set(Object.hasOwn(postings, term) ? postings[term] : []);
+    for (const at of hits) if (!has.has(at)) hits.delete(at);
+  }
+  return hits;
 }
 
 // POSIX single-quote a shell word — project paths contain spaces.
@@ -138,23 +177,76 @@ function durMs(s) {
   return isFinite(a) && isFinite(b) && b > a ? b - a : 0;
 }
 
-// Highlight the (lowercased) needle `q` inside `t`, wrapping each hit
-// in <span class="hl">. Called everywhere we fuzzy-match user input.
-function hl(t, q) {
-  if (!q) return esc(t);
-  const lo = t.toLowerCase();
+// Case-insensitive pattern for any of `needles`, or null without one.
+// Global, for `hl`; test with `t.search(re) >= 0`, which ignores lastIndex.
+function matcher(needles) {
+  const alts = needles.filter(Boolean).map((s) => s.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&'));
+  return alts.length ? new RegExp(alts.join('|'), 'giu') : null;
+}
+
+// Escape `t`, wrapping each match of `re` in <span class="hl">.
+function hl(t, re) {
+  if (!re) return esc(t);
   let r = '',
     last = 0;
-  while (true) {
-    const i = lo.indexOf(q, last);
-    if (i < 0) {
-      r += esc(t.slice(last));
-      break;
-    }
-    r += esc(t.slice(last, i)) + '<span class="hl">' + esc(t.slice(i, i + q.length)) + '</span>';
-    last = i + q.length;
+  for (const m of t.matchAll(re)) {
+    r += esc(t.slice(last, m.index)) + '<span class="hl">' + esc(m[0]) + '</span>';
+    last = m.index + m[0].length;
   }
-  return r;
+  return r + esc(t.slice(last));
+}
+
+// Fenced-code syntax highlight. Splits on ```lang ... ``` blocks, tokenizes
+// inside each, escapes outside. Intentionally tiny — keywords, strings,
+// numbers and line comments. Other langs get the code-block styling but no
+// keyword coloring. A Map, because `lang` comes from the log: on a plain
+// object `constructor` would find Object.prototype's.
+const KW = new Map(
+  Object.entries({
+    js: 'async await break case catch class const continue default delete do else export extends finally for from function if import in instanceof let new null of return super switch this throw try typeof undefined var void while yield true false',
+    ts: 'async await break case catch class const continue default delete do else enum export extends finally for from function if implements import in instanceof interface let new null of return super switch this throw try type typeof undefined var void while yield true false',
+    py: 'and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield',
+    rs: 'as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while',
+    go: 'break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil',
+    sh: 'if then else elif fi case esac for while do done in function return exit',
+  }).map(([lang, words]) => [lang, new Set(words.split(' '))])
+);
+KW.set('python', KW.get('py')).set('rust', KW.get('rs')).set('bash', KW.get('sh'));
+
+// Comment, string, number, word — in that order of precedence. A string
+// left open runs to the end of the block.
+const codeTokens = (comment) => {
+  const string = ['"', "'", '`']
+    .map((c) => `${c}[^${c}\\\\]*(?:\\\\[^][^${c}\\\\]*)*${c}?`)
+    .join('|');
+  return new RegExp(`(${comment}.*)|(${string})|(\\d[\\d._xXa-fA-F]*)|([a-zA-Z_$][\\w$]*)`, 'g');
+};
+const RE_SLASH_LANG = codeTokens('//');
+const RE_HASH_LANG = codeTokens('#');
+function tok(code, lang) {
+  const kws = KW.get(lang);
+  const re = /^(py|python|sh|bash)$/.test(lang) ? RE_HASH_LANG : RE_SLASH_LANG;
+  let out = '',
+    last = 0;
+  for (const m of code.matchAll(re)) {
+    const [text, comment, string, number, word] = m;
+    const cls = comment ? 'cm' : string ? 'st' : number ? 'nm' : kws?.has(word) ? 'kw' : '';
+    out += esc(code.slice(last, m.index));
+    out += cls ? '<span class="' + cls + '">' + esc(text) + '</span>' : esc(text);
+    last = m.index + text.length;
+  }
+  return out + esc(code.slice(last));
+}
+const RE_FENCE = /```([a-zA-Z0-9]*)\n?([\s\S]*?)```/g;
+function hlCode(text) {
+  let out = '',
+    last = 0;
+  for (const m of text.matchAll(RE_FENCE)) {
+    out += esc(text.slice(last, m.index));
+    out += '<pre class="code"><code>' + tok(m[2], m[1].toLowerCase()) + '</code></pre>';
+    last = m.index + m[0].length;
+  }
+  return out + esc(text.slice(last));
 }
 
 // Session display name — summary preferred; first user message as
