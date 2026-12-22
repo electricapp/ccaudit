@@ -70,7 +70,7 @@ jobs:
       - name: Check licenses + sources + duplicates
         # Policy lives in the committed deny.toml (single source of truth,
         # shared with the scheduled supply-chain workflow).
-        run: cargo deny check --config deny.toml
+        run: cargo deny check
 
       - name: Verify Cargo.lock is committed and fresh
         run: |

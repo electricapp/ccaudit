@@ -384,7 +384,7 @@ jobs:
           cargo install cargo-deny@0.22.3 --locked
       - run: cargo audit --deny warnings
       - run: cargo audit --deny yanked
-      - run: cargo deny check --config deny.toml
+      - run: cargo deny check
 ```
 
 > When `cargo audit` ignores an advisory, mirror the exact RUSTSEC id in
