@@ -102,7 +102,7 @@ impl Source for ClaudeCode {
 
     fn base_price(&self, model: &str) -> Option<&Pricing> {
         super::prices::get()
-            .and_then(|table| table.lookup(&name_candidates(model)))
+            .lookup(&name_candidates(model))
             .or_else(|| super::prices::builtin_price(model))
     }
 
@@ -119,7 +119,7 @@ impl Source for ClaudeCode {
     }
 }
 
-/// The names LiteLLM may list a Claude model under: as logged, then
+/// The names `LiteLLM` may list a Claude model under: as logged, then
 /// without its date.
 fn name_candidates(model: &str) -> Vec<String> {
     let mut names = vec![model.to_owned(), format!("anthropic/{model}")];

@@ -63,7 +63,7 @@ impl Source for Codex {
 
     fn base_price(&self, model: &str) -> Option<&Pricing> {
         super::prices::get()
-            .and_then(|table| table.lookup(&openai_name_candidates(model)))
+            .lookup(&openai_name_candidates(model))
             .or_else(|| super::prices::builtin_price(model))
             .or_else(|| codex_known(model))
     }

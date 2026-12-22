@@ -126,7 +126,7 @@ impl Report {
         let mut pct = FxHashMap::default();
         if let Some(limit) = opts.cost_limit.filter(|_| self.bucket == Bucket::Block) {
             for (key, row) in self.rows() {
-                *pct.entry(key.bucket).or_insert(0.0) += row.usage.cost.total() / limit * 100.0;
+                *pct.entry(key.bucket).or_insert(0.0) += 100.0 * row.usage.cost.total() / limit;
             }
         }
         pct
@@ -243,6 +243,6 @@ mod tests {
             order(&r, Bucket::Day, Some(2), Some(Order::Desc)),
             [12, 11, 11]
         );
-        assert!(order(&r, Bucket::Day, Some(0), None).is_empty());
+        assert_eq!(order(&r, Bucket::Day, Some(0), None), [0; 0]);
     }
 }

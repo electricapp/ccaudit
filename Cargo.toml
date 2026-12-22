@@ -25,7 +25,7 @@ authors = ["electricapp"]
 # `cargo install ccaudit --features full` opts into the full set.
 default = ["tui", "web"]
 full = ["tui", "web", "locale"]
-# Interactive TUI (ratatui/crossterm/nucleo fuzzy search).
+# Interactive TUI (ratatui/crossterm/nucleo title search).
 tui = ["dep:ratatui", "dep:crossterm", "dep:nucleo-matcher"]
 # Static web report + local server (no extra deps, but the feature gates
 # ~60KB of generation+serve code).

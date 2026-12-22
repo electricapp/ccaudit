@@ -5,6 +5,8 @@
 // second and share messages, several models, and usage around midnight.
 // Every view is held to the same totals over it.
 
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
 mod common;
 
 use common::{
@@ -47,7 +49,7 @@ const APP: &str = "-Users-me-code-my-app";
 fn corpus() -> Harness {
     let h = Harness::new();
     let shared = reply("shared", "claude-opus-4-8", START, 50_000);
-    write(
+    let _ = write(
         &h,
         APP,
         "s1.jsonl",
@@ -57,7 +59,7 @@ fn corpus() -> Harness {
             reply("a1", "claude-haiku-4-5", LATER, 700),
         ],
     );
-    write(
+    let _ = write(
         &h,
         APP,
         "s1/subagents/agent-1.jsonl",
@@ -66,7 +68,7 @@ fn corpus() -> Harness {
             &reply("sub1", "claude-opus-4-8", LATER, 9_000),
         )],
     );
-    write(
+    let _ = write(
         &h,
         "-Users-me-code-other",
         "fork.jsonl",
@@ -306,6 +308,22 @@ fn an_unpriced_model_is_always_named() {
             assert!(read_stderr(&out).contains("claude-unheard-of-9"), "{tz}");
         }
     }
+}
+
+#[test]
+fn the_status_line_marks_a_cost_it_cannot_know() {
+    let h = Harness::new();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let log = write(
+        &h,
+        APP,
+        "s.jsonl",
+        &[reply("a", "claude-opus-4-8", &now, 10)],
+    );
+    let line = || read_stdout(&h.run(&["statusline"]));
+    assert!(!line().contains('+'), "{}", line());
+    append(&log, &reply("b", "claude-unheard-of-9", &now, 10));
+    assert_eq!(line().matches('+').count(), 2, "{}", line());
 }
 
 /// A `curl` that serves `prices` and counts how often it is asked.
@@ -593,5 +611,5 @@ fn codex_transcripts_survive_an_unwritable_cache() {
         messages.len() as u64,
         session["msg_count"].as_u64().unwrap()
     );
-    assert!(!messages.is_empty());
+    assert!(messages.iter().any(|m| m["tokens"]["output"] == 400));
 }

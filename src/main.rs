@@ -290,11 +290,11 @@ fn run_tui(
 #[allow(clippy::print_stderr)]
 fn resume_session(argv: &[String], cwd: Option<&str>) {
     use std::process::Command;
-    let Some((program, args)) = argv.split_first() else {
+    let Some((program, rest)) = argv.split_first() else {
         return;
     };
     let mut cmd = Command::new(program);
-    let _ = cmd.args(args);
+    let _ = cmd.args(rest);
     // Agents look a conversation up under the working directory's project,
     // so resuming another project's session needs a chdir first. A
     // recorded cwd that no longer exists is skipped: chdir would fail and
