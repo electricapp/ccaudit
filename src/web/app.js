@@ -1,18 +1,14 @@
-/* global matcher, uniqueSlugs, searchIndex, hlCode */
 // The active provider's payload and everything computed from it, replaced
 // whole by `loadSource`: nothing derived from one provider can outlive it.
 // Null until the first payload lands; #app is inert until then, so no
 // handler below runs without one.
 //   src       provider id
 //   projects  index.json's projects, each with a unique `slug`
-//   sessions  every session as {p, s, pi, si}, in index.json order — the
-//             order search postings count in
-//   models    model names, sorted
+//   sessions  every session as {p, s, pi, si, start, end}, times in ms, in
+//             index.json order — the order search postings count in
+//   models    model names; usage rows hold positions in it
 //   postings  search word → positions into `sessions`
 //   words     the postings' words, sorted for prefix lookup
-//   daily     per-day rollup: {p:[projects], m:[models], d:[days],
-//             rows:[[day, project, model, in, out, cr, cw, cost], ...]}
-//   agg       last dashboard aggregation, see computeDashAgg
 let data = null;
 
 // Where the user is. `cp`/`cs` are positions of the project and session in
@@ -165,7 +161,7 @@ async function loadSource(id) {
     if (seq === loadSeq) M.innerHTML = errorState('failed to load ' + srcLabel(id), String(e));
     return false;
   }
-  for (const m of modelFilters) if (!data.models.includes(m)) modelFilters.delete(m);
+  for (const m of modelFilters) if (!modelNames().includes(m)) modelFilters.delete(m);
   renderModelDrop();
   renderSourceDrop();
   return true;
@@ -174,20 +170,30 @@ function buildData(src, index, search) {
   const projects = index.projects;
   const slugs = uniqueSlugs(projects.map((p) => p.name));
   projects.forEach((p, pi) => (p.slug = slugs[pi]));
-  const sessions = projects.flatMap((p, pi) => p.sessions.map((s, si) => ({ p, s, pi, si })));
+  const sessions = projects.flatMap((p, pi) =>
+    p.sessions.map((s, si) => {
+      const start = Date.parse(s.started_at),
+        end = Date.parse(s.ended_at);
+      return { p, s, pi, si, start, end };
+    })
+  );
   return {
     src,
     projects,
     sessions,
-    models: [...new Set(sessions.map(({ s }) => modelOf(s)))].sort(),
+    models: index.models,
     postings: search.w,
     words: Object.keys(search.w).sort(),
-    daily: index.daily,
-    agg: null,
   };
 }
-function modelOf(s) {
-  return s.model || 'unknown';
+const UNKNOWN_MODEL = 'unknown';
+function modelName(i) {
+  return data.models[i] || UNKNOWN_MODEL;
+}
+// What the model filter offers.
+function modelNames() {
+  const unknown = data.sessions.some(({ s }) => s.usage.some((row) => row[1] < 0));
+  return [...data.models].sort().concat(unknown ? UNKNOWN_MODEL : []);
 }
 
 // The manifest names the provider to open on, so it comes first.
@@ -302,7 +308,7 @@ window.addEventListener('popstate', route);
 //
 // One column schema for every list/aggregate view. Each row passes a
 // uniform record shape (date, identity, sessions, messages, tokens,
-// cost, duration + breakdown fields for tooltips). Headers click to sort.
+// cost, duration + a tally's fields for tooltips). Headers click to sort.
 const UCOLS = [
   { key: 'date', label: 'Date', cls: 'col-date', align: 'l', def: 'desc' },
   { key: 'identity', label: '%LBL%', cls: 'col-ident', align: 'l', def: 'asc' },
@@ -348,7 +354,7 @@ function sortRows(rows, view) {
   rows.sort((a, b) => {
     let av = a[k],
       bv = b[k];
-    if (k === 'identity' || k === 'date') {
+    if (k === 'identity') {
       av = String(av || '').toLowerCase();
       bv = String(bv || '').toLowerCase();
       if (av < bv) return -1 * d;
@@ -359,26 +365,30 @@ function sortRows(rows, view) {
   });
   return rows;
 }
-// Row record for one session. `withProject` leads with the project's name,
-// for tables that mix projects.
-function sessionRow({ p, s, pi, si }, withProject) {
+// Row records are a tally plus how to show it. `withProject` leads with the
+// project's name, for tables that mix projects.
+function sessionRow({ p, s, pi, si, start, tally }, withProject) {
   const nm = dn(s);
-  const tp = tokenParts(s);
   return {
-    date: s.started_at,
+    ...tally,
+    date: start,
     identity: withProject ? p.name + ' / ' + nm : nm,
     identityHtml: () =>
       (withProject ? '<span class="search-proj">' + esc(p.name) + '</span> ' : '') +
       hl(nm.length > 90 ? nm.slice(0, 87) + '...' : nm, nameMatcher()),
     sessions: null,
-    messages: s.msg_count,
-    tokens: tp.sum,
-    cost: s.cost || 0,
-    duration: durMs(s),
-    breakdown: tp,
-    costBreakdown: costParts(s),
     click: 'oS(' + pi + ',' + si + ')',
     dataSess: pi + ':' + si,
+  };
+}
+function projectRow([pi, tally]) {
+  const { name } = data.projects[pi];
+  return {
+    ...tally,
+    date: tally.last,
+    identity: name,
+    identityHtml: () => hl(name, nameMatcher()),
+    click: 'oP(' + pi + ')',
   };
 }
 
@@ -471,27 +481,14 @@ function buildTable(view, identLbl, rows) {
         continue;
       }
       if (c.key === 'tokens') {
-        const tip = r.breakdown ? ' data-tip="' + esc(tokTip(r.breakdown)) + '"' : '';
-        const cls = c.cls + align + dimCls + (tip ? ' tipcell' : '');
-        h += '<td class="' + cls + '"' + tip + '>' + ft(r.tokens || 0) + '</td>';
+        const cls = c.cls + align + ' tipcell';
+        h += '<td class="' + cls + '" data-tip="' + tokTip(r) + '">' + ft(r.tokens) + '</td>';
         continue;
       }
       if (c.key === 'cost') {
-        const tip =
-          ' data-tip="' +
-          esc(
-            costTip(r.cost || 0, r.sessions || 0, r.messages || 0, r.tokens || 0, r.costBreakdown)
-          ) +
-          '"';
-        h +=
-          '<td class="' +
-          c.cls +
-          align +
-          ' tipcell"' +
-          tip +
-          '><span class="cost-val">' +
-          fc(r.cost || 0) +
-          '</span></td>';
+        const cls = c.cls + align + ' tipcell';
+        h += '<td class="' + cls + '" data-tip="' + esc(costTip(r)) + '">';
+        h += '<span class="cost-val">' + fc(r.cost) + '</span></td>';
         continue;
       }
       if (c.key === 'duration') {
@@ -527,7 +524,7 @@ function buildTable(view, identLbl, rows) {
 // when the Set is empty; individual rows highlight + show a checkmark
 // (CSS) when present in the Set.
 function renderModelDrop() {
-  const opts = [{ v: '', l: 'all models' }, ...data.models.map((m) => ({ v: m, l: m }))];
+  const opts = [{ v: '', l: 'all models' }, ...modelNames().map((m) => ({ v: m, l: m }))];
   let h =
     '<button type="button" class="drop-btn" aria-haspopup="listbox" aria-expanded="false">' +
     esc(modelLabel()) +
@@ -642,8 +639,16 @@ function resetAll() {
   // Last: it renders, once the default provider's payload is in place.
   setSource(SRC_DEFAULT);
 }
-function inModel(s) {
-  return !modelFilters.size || modelFilters.has(modelOf(s));
+// The sessions of `refs` that pass the date and model filters, with what
+// they used under them.
+function selected(refs) {
+  return selectSessions(refs, {
+    from: dateFrom ? dayStart(dateFrom) : -Infinity,
+    to: dateTo ? dayStart(dateTo, 1) : Infinity,
+    models: modelFilters.size
+      ? new Set([...modelFilters].map((m) => data.models.indexOf(m))) // unknown is -1
+      : null,
+  });
 }
 
 S.addEventListener('input', () => {
@@ -690,17 +695,14 @@ function applyDateBounds() {
   DT.min = dateFrom || '';
 }
 
-// Preset ranges: `days == null` clears the filter (shows everything).
-// Highlights the matching preset pill; manual edits clear the highlight.
+// Preset ranges: the last `days` days, today included; null clears the
+// filter. Highlights the matching pill; manual edits clear the highlight.
 function setDateRange(days) {
-  if (days == null) {
-    dateFrom = '';
-    dateTo = '';
-  } else {
-    const now = new Date();
-    dateTo = now.toISOString().slice(0, 10);
-    dateFrom = new Date(now.getTime() - days * 86400000).toISOString().slice(0, 10);
-  }
+  const now = new Date();
+  dateFrom = days
+    ? localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1))
+    : '';
+  dateTo = days ? localDay(now) : '';
   DF.value = dateFrom;
   DT.value = dateTo;
   applyDateBounds();
@@ -1214,9 +1216,10 @@ const PALETTE = [
 // Shared by the `c` key and the palette.
 function copyResume() {
   const s = view === 'messages' ? data.projects[cp].sessions[cs] : selectedRow();
-  if (!s) return false;
-  navigator.clipboard.writeText(resumeCmd(s));
-  flashToast('copied ' + resumeCmd(s));
+  const cmd = s && resumeCmd(s);
+  if (!cmd) return false;
+  navigator.clipboard.writeText(cmd);
+  flashToast('copied ' + cmd);
   return true;
 }
 
@@ -1409,14 +1412,6 @@ function loadingState(label) {
 function nameMatcher() {
   return matcher(view === 'search' ? tokenize(q) : [q]);
 }
-function inDate(iso) {
-  if (!iso || iso.length < 10) return true;
-  const d = iso.slice(0, 10);
-  if (dateFrom && d < dateFrom) return false;
-  if (dateTo && d > dateTo) return false;
-  return true;
-}
-
 // Is any non-default state active? Controls the reset button's
 // "actionable" look (yellow vs dim). Includes filters, but also sort
 // selections, dashboard expansion, and scope — since `r` resets all of
@@ -1459,7 +1454,7 @@ function updateCrumbs() {
   const p = view === 'search' ? null : data.projects[cp];
   const pName = p && p.name;
   // Show the session id rather than the truncated first-message text —
-  // it's stable, copy-pasteable, and what `claude -r` takes.
+  // it's stable, copy-pasteable, and what the agent resumes by.
   const sName = p && cs != null ? p.sessions[cs].id : null;
   // A dim crumb is inert (pointer-events:none), so it drops out of the
   // tab order too rather than advertising a button that does nothing.
@@ -1528,87 +1523,10 @@ function nothingHere(title, body) {
 }
 
 // --- Projects view ---
-// Recompute a project's totals over just the sessions that pass the
-// current date filter. Returns null when no sessions qualify — caller
-// hides the project in that case.
-function projectStats(p) {
-  const filtered = dateFrom || dateTo || modelFilters.size;
-  const ss = filtered ? p.sessions.filter((s) => inDate(s.started_at) && inModel(s)) : p.sessions;
-  if (!ss.length) return null;
-  let msg_count = 0,
-    cost = 0,
-    ti = 0,
-    to = 0,
-    tcr = 0,
-    tcc = 0,
-    ci = 0,
-    co = 0,
-    ccr = 0,
-    ccc = 0,
-    last = '',
-    dur = 0;
-  for (const s of ss) {
-    msg_count += s.msg_count;
-    cost += s.cost;
-    ti += s.total_input_tokens;
-    to += s.total_output_tokens;
-    tcr += s.total_cache_read;
-    tcc += s.total_cache_create;
-    ci += s.cost_input || 0;
-    co += s.cost_output || 0;
-    ccr += s.cost_cache_read || 0;
-    ccc += s.cost_cache_create || 0;
-    if (s.started_at && s.started_at > last) last = s.started_at;
-    dur += durMs(s);
-  }
-  return {
-    sessions: ss.length,
-    msg_count,
-    cost,
-    total_input: ti,
-    total_output: to,
-    total_cache_read: tcr,
-    total_cache_create: tcc,
-    cost_input: ci,
-    cost_output: co,
-    cost_cache_read: ccr,
-    cost_cache_create: ccc,
-    last_active: last || null,
-    duration_ms: dur,
-  };
-}
-
 function rProjects() {
-  const rows = [];
   const re = nameMatcher();
-  data.projects.forEach((p, i) => {
-    if (re && p.name.search(re) < 0) return;
-    const st = projectStats(p);
-    if (!st) return;
-    rows.push({
-      date: st.last_active,
-      identity: p.name,
-      identityHtml: () => hl(p.name, re),
-      sessions: st.sessions,
-      messages: st.msg_count,
-      tokens: st.total_input + st.total_output + st.total_cache_read + st.total_cache_create,
-      cost: st.cost,
-      duration: st.duration_ms,
-      breakdown: {
-        input: st.total_input,
-        output: st.total_output,
-        cache_read: st.total_cache_read,
-        cache_create: st.total_cache_create,
-      },
-      costBreakdown: {
-        input: st.cost_input,
-        output: st.cost_output,
-        cache_read: st.cost_cache_read,
-        cache_create: st.cost_cache_create,
-      },
-      click: 'oP(' + i + ')',
-    });
-  });
+  const refs = data.sessions.filter(({ p }) => !re || p.name.search(re) >= 0);
+  const rows = [...rollup(selected(refs)).projects].map(projectRow);
   M.innerHTML = rows.length
     ? buildTable('projects', 'Projects', rows)
     : nothingHere('no projects', 'No ' + srcLabel(data.src) + ' sessions found yet.');
@@ -1626,12 +1544,8 @@ function oP(pi) {
 // --- Sessions view ---
 function rSessions() {
   const re = nameMatcher();
-  const rows = data.sessions
-    .filter(
-      ({ pi, s }) =>
-        pi === cp && inDate(s.started_at) && inModel(s) && (!re || dn(s).search(re) >= 0)
-    )
-    .map((ref) => sessionRow(ref, false));
+  const refs = data.sessions.filter(({ pi, s }) => pi === cp && (!re || dn(s).search(re) >= 0));
+  const rows = selected(refs).map((ref) => sessionRow(ref, false));
   M.innerHTML = rows.length
     ? buildTable('sessions', 'Sessions', rows)
     : nothingHere('no sessions', 'This project has no sessions yet.');
@@ -1651,10 +1565,8 @@ function rSearch() {
         );
     return;
   }
-  const rows = [...hits]
-    .map((i) => data.sessions[i])
-    .filter(({ s }) => inDate(s.started_at) && inModel(s))
-    .map((ref) => sessionRow(ref, true));
+  const refs = [...hits].map((i) => data.sessions[i]);
+  const rows = selected(refs).map((ref) => sessionRow(ref, true));
   M.innerHTML = rows.length ? buildTable('search', 'Results', rows) : nothingHere('no matches');
 }
 
@@ -1790,12 +1702,13 @@ function rMessages() {
   // would put it in a JS-string context, where HTML-escaping alone can't
   // stop a crafted id breaking out.
   const rcmd = resumeCmd(s);
-  h +=
-    '<button class="pbtn resume" title="copy `' +
-    esc(rcmd) +
-    '`" data-resume="' +
-    esc(rcmd) +
-    '">resume</button>';
+  if (rcmd)
+    h +=
+      '<button class="pbtn resume" title="copy `' +
+      esc(rcmd) +
+      '`" data-resume="' +
+      esc(rcmd) +
+      '">resume</button>';
   // Custom dropdown (matches site theme, no OS popup).
   h += '<div class="drop" data-drop="detail" title="detail level">';
   h +=
@@ -2021,352 +1934,33 @@ function jumpMatch(dir) {
   if (el.tagName === 'DETAILS') el.open = true;
 }
 
-// --- Dashboard aggregation (memoized) ---
-//
-// Single walk over every session in scope, producing the bundle of
-// derived structures the dashboard consumes (totals, by-model,
-// by-project, by-day, by-hour, top-N sessions). Cached because none of
-// the dashboard's interactive affordances (sort, expand, navigation
-// back) actually change the underlying numbers — only filter changes do.
-function dashAggKeyOf() {
-  return JSON.stringify([cp, cs, dateFrom, dateTo, [...modelFilters].sort()]);
-}
-function computeDashAgg() {
-  const key = dashAggKeyOf();
-  if (data.agg && data.agg.key === key) return data.agg;
-  let ts = 0,
-    tm = 0,
-    tc = 0,
-    ti = 0,
-    to = 0,
-    tcr = 0,
-    tcc = 0;
-  const byProject = [];
-  const byModel = {};
-  const byDay = {};
-  const byProjectMap = {};
-  const byHour = {};
-  const byTool = {};
-  const activeDays = new Set();
-  let projCount = 0;
-  let maxDayTokens = 0;
-  const allSessions = [];
-  for (let h = 0; h < 24; h++)
-    byHour[h] = { input: 0, output: 0, cache_read: 0, cache_create: 0, _cost: 0, _count: 0 };
-  data.projects.forEach((p, pi) => {
-    if (cp != null && pi !== cp) return;
-    let pc = 0,
-      psess = 0,
-      pmsgs = 0,
-      ptok = 0,
-      pin = 0,
-      pout = 0,
-      pcr = 0,
-      pcc = 0,
-      pci = 0,
-      pco = 0,
-      pccr = 0,
-      pccc = 0,
-      pLast = '',
-      pdur = 0;
-    p.sessions.forEach((s, si) => {
-      if (cs != null && si !== cs) return;
-      if (!inDate(s.started_at) || !inModel(s)) return;
-      allSessions.push({ p, s, pi, si });
-      const tin = s.total_input_tokens || 0;
-      const tout = s.total_output_tokens || 0;
-      const tcache_r = s.total_cache_read || 0;
-      const tcache_w = s.total_cache_create || 0;
-      const tcost = s.cost || 0;
-      const ci = s.cost_input || 0;
-      const co = s.cost_output || 0;
-      const ccr = s.cost_cache_read || 0;
-      const ccc = s.cost_cache_create || 0;
-      const tokSum = tin + tout + tcache_r + tcache_w;
-      const sdur = durMs(s);
-      ts++;
-      tm += s.msg_count;
-      tc += tcost;
-      ti += tin;
-      to += tout;
-      tcr += tcache_r;
-      tcc += tcache_w;
-      pc += tcost;
-      psess++;
-      pmsgs += s.msg_count;
-      ptok += tokSum;
-      pdur += sdur;
-      pin += tin;
-      pout += tout;
-      pcr += tcache_r;
-      pcc += tcache_w;
-      pci += ci;
-      pco += co;
-      pccr += ccr;
-      pccc += ccc;
-      if (s.started_at && s.started_at > pLast) pLast = s.started_at;
-      const mod = modelOf(s);
-      const mRec =
-        byModel[mod] ||
-        (byModel[mod] = {
-          sessions: 0,
-          msgs: 0,
-          tokens: 0,
-          cost: 0,
-          lastActive: '',
-          input: 0,
-          output: 0,
-          cache_read: 0,
-          cache_create: 0,
-          duration: 0,
-          cost_input: 0,
-          cost_output: 0,
-          cost_cache_read: 0,
-          cost_cache_create: 0,
-        });
-      mRec.sessions++;
-      mRec.msgs += s.msg_count;
-      mRec.tokens += tokSum;
-      mRec.cost += tcost;
-      mRec.input += tin;
-      mRec.output += tout;
-      mRec.cache_read += tcache_r;
-      mRec.cache_create += tcache_w;
-      mRec.duration += sdur;
-      mRec.cost_input += ci;
-      mRec.cost_output += co;
-      mRec.cost_cache_read += ccr;
-      mRec.cost_cache_create += ccc;
-      if (s.started_at && s.started_at > mRec.lastActive) mRec.lastActive = s.started_at;
-      // msgs + session counts per day are still keyed on `started_at`
-      // (a session is "one session" regardless of how it's distributed
-      // across midnights). Token + cost bucketing is handled below in
-      // the daily.rows pass so cross-midnight tokens attribute to the
-      // calendar day the message actually landed on.
-      const startDay = dayStr(s.started_at);
-      if (startDay) {
-        const dRec = byDay[startDay] || (byDay[startDay] = emptyDay());
-        dRec.msgs += s.msg_count;
-        dRec.sessions++;
-        activeDays.add(startDay);
-      }
-      const rows = s.hourly;
-      if (rows && rows.length) {
-        let sessTok = 0;
-        for (const r of rows) sessTok += r[1] + r[2] + r[3] + r[4];
-        const costPerTok = sessTok > 0 ? tcost / sessTok : 0;
-        for (const r of rows) {
-          // UTC hour — the heatmap/day buckets key on UTC days (same
-          // as the daily rollup), so the hour chart must match or the
-          // dashboard panels disagree about where tokens landed.
-          const hour = new Date(r[0] * 1000).getUTCHours();
-          const b = byHour[hour];
-          b.input += r[1];
-          b.output += r[2];
-          b.cache_read += r[3];
-          b.cache_create += r[4];
-          b._cost += (r[1] + r[2] + r[3] + r[4]) * costPerTok;
-          b._count++;
-        }
-      }
-      // Tool invocation counts — summed across the in-scope sessions
-      // and rendered as the pie's "by tool" mode.
-      if (s.tool_counts) {
-        for (const [name, n] of Object.entries(s.tool_counts)) {
-          byTool[name] = (byTool[name] || 0) + n;
-        }
-      }
-    });
-    if (psess > 0) {
-      projCount++;
-      byProject.push({
-        name: p.name,
-        pi,
-        sessions: psess,
-        msgs: pmsgs,
-        tokens: ptok,
-        cost: pc,
-        lastActive: pLast,
-        input: pin,
-        output: pout,
-        cache_read: pcr,
-        cache_create: pcc,
-        duration: pdur,
-        cost_input: pci,
-        cost_output: pco,
-        cost_cache_read: pccr,
-        cost_cache_create: pccc,
-      });
-      byProjectMap[p.name] = {
-        input: pin,
-        output: pout,
-        cache_read: pcr,
-        cache_create: pcc,
-        cost: pc,
-        msgs: pmsgs,
-        sessions: psess,
-        tokens: ptok,
-      };
-    }
-  });
-  // Token + cost per day come from the daily rollup — the same cache preaggs that
-  // back `ccaudit daily`. Preaggs are keyed on (day, model, project)
-  // with cross-session dedup applied at build time, so a session that
-  // spans midnight attributes to both days correctly.
-  //
-  // Filters: project scope maps to a project-name allow-set; date and
-  // model filters replay the dropdown state against each row's day
-  // string / model name.
-  //
-  // Session scope has no per-session dimension in it (preaggs fold
-  // sessions together). For a scope that small the heatmap is a
-  // decoration anyway, so fall back to the session's own `hourly`
-  // rolled up per UTC day with cost distributed proportional to tokens.
-  if (cs != null) {
-    const one = allSessions.length === 1 ? allSessions[0].s : null;
-    if (one && one.hourly && one.hourly.length) {
-      let sessTok = 0;
-      for (const r of one.hourly) sessTok += r[1] + r[2] + r[3] + r[4];
-      const costPerTok = sessTok > 0 ? (one.cost || 0) / sessTok : 0;
-      for (const r of one.hourly) {
-        const day = new Date(r[0] * 1000).toISOString().slice(0, 10);
-        const dRec = byDay[day] || (byDay[day] = emptyDay());
-        const rowTok = r[1] + r[2] + r[3] + r[4];
-        dRec.input += r[1];
-        dRec.output += r[2];
-        dRec.cache_read += r[3];
-        dRec.cache_create += r[4];
-        dRec.tokens += rowTok;
-        dRec.cost += rowTok * costPerTok;
-        if (dRec.tokens > maxDayTokens) maxDayTokens = dRec.tokens;
-        activeDays.add(day);
-      }
-    }
-  } else {
-    const { daily } = data;
-    // Allowed project indices into daily.p — matches by name against the
-    // same prettified slug used on both sides (see `prettify_project_name`
-    // in source/claude_code.rs).
-    const allowProj = new Set();
-    data.projects.forEach((p, pi) => {
-      if (cp != null && pi !== cp) return;
-      const idx = daily.p.indexOf(p.name);
-      if (idx >= 0) allowProj.add(idx);
-    });
-    for (const row of daily.rows) {
-      const [di, pi, mi, inp, out, cr, cw, cost] = row;
-      if (!allowProj.has(pi)) continue;
-      const day = daily.d[di];
-      if (dateFrom && day < dateFrom) continue;
-      if (dateTo && day > dateTo) continue;
-      if (!inModel({ model: daily.m[mi] })) continue;
-      const dRec = byDay[day] || (byDay[day] = emptyDay());
-      dRec.input += inp;
-      dRec.output += out;
-      dRec.cache_read += cr;
-      dRec.cache_create += cw;
-      dRec.tokens += inp + out + cr + cw;
-      dRec.cost += cost;
-      if (dRec.tokens > maxDayTokens) maxDayTokens = dRec.tokens;
-      activeDays.add(day);
-    }
-  }
-  const nDays = Math.max(1, activeDays.size);
-  for (let h = 0; h < 24; h++) {
-    const b = byHour[h];
-    b.input /= nDays;
-    b.output /= nDays;
-    b.cache_read /= nDays;
-    b.cache_create /= nDays;
-    b._cost /= nDays;
-    b._days = activeDays.size;
-  }
-  byProject.sort((a, b) => b.cost - a.cost);
-  allSessions.sort((a, b) => b.s.cost - a.s.cost);
-  data.agg = {
-    key,
-    ts,
-    tm,
-    tc,
-    ti,
-    to,
-    tcr,
-    tcc,
-    byProject,
-    byModel,
-    byDay,
-    byProjectMap,
-    byHour,
-    byTool,
-    projCount,
-    maxDayTokens,
-    allSessions,
-  };
-  return data.agg;
-}
-
 // --- Dashboard view ---
 function rDash() {
-  // Aggregation is the expensive part of rDash — running it on every
-  // render (sort click, expand-more click, navigation back to dash)
-  // wastes work since none of those actions invalidate the underlying
-  // numbers. Cache keyed on the inputs that actually shape the result.
-  const agg = computeDashAgg();
-  const {
-    ts,
-    tm,
-    tc,
-    ti,
-    to,
-    tcr,
-    tcc,
-    byProject,
-    byModel,
-    byDay,
-    byProjectMap,
-    byHour,
-    byTool,
-    projCount,
-    maxDayTokens,
-    allSessions,
-  } = agg;
+  const inScope = data.sessions.filter(
+    ({ pi, si }) => (cp == null || pi === cp) && (cs == null || si === cs)
+  );
+  const sessions = selected(inScope);
+  const { total, projects, models, days, hours, tools } = rollup(sessions);
+  const card = (value, label, cls = '') =>
+    '<div class="card"><div class="card-val' +
+    cls +
+    '">' +
+    value +
+    '</div><div class="card-lbl">' +
+    label +
+    '</div></div>';
 
   let h = '<div class="dash">';
 
-  // Overview cards
   h += '<h2>overview</h2><div class="cards">';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(ts) +
-    '</div><div class="card-lbl">sessions</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(tm) +
-    '</div><div class="card-lbl">messages</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(projCount) +
-    '</div><div class="card-lbl">projects</div></div>';
-  h +=
-    '<div class="card"><div class="card-val green">' +
-    fc(tc) +
-    '</div><div class="card-lbl">estimated cost</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(ti) +
-    '</div><div class="card-lbl">input tokens</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(to) +
-    '</div><div class="card-lbl">output tokens</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(tcc) +
-    '</div><div class="card-lbl">cache write</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(tcr) +
-    '</div><div class="card-lbl">cache read</div></div>';
+  h += card(ft(total.sessions), 'sessions');
+  h += card(ft(total.messages), 'messages');
+  h += card(ft(projects.size), 'projects');
+  h += card(fc(total.cost), 'estimated cost', ' green');
+  h += card(ft(total.input), 'input tokens');
+  h += card(ft(total.output), 'output tokens');
+  h += card(ft(total.cache_create), 'cache write');
+  h += card(ft(total.cache_read), 'cache read');
   h += '</div>';
 
   // Charts: big pie on the left spanning both rows; histogram on top
@@ -2375,7 +1969,8 @@ function rDash() {
   h += '<div class="dash-charts">';
   // Pie chart panel: toggle buttons double as the section label; no
   // redundant "by model" / "by tool" heading.
-  const pieData = pieMode === 'tool' ? byTool : byModel;
+  const slices =
+    pieMode === 'tool' ? [...tools] : [...models].map(([m, t]) => [modelName(m), t.cost]);
   h +=
     '<div class="chart-panel pie-panel"><div class="panel-head"><div class="pie-toggle">' +
     buildModeToggle(
@@ -2387,7 +1982,7 @@ function rDash() {
       'setPieMode'
     ) +
     '</div></div>' +
-    buildPie(pieData, pieMode) +
+    buildPie(slices, pieMode) +
     '</div>';
   h +=
     '<div class="chart-panel hist-panel"><div class="panel-head"><h3>tokens by</h3><div class="hist-toggle">';
@@ -2402,15 +1997,21 @@ function rDash() {
   );
   h += '</div></div>';
   if (histMode === 'hour') {
-    h += buildHist(byHour, 'hour', CATS_TOKENS);
+    // From 06:00, a typical start of day, averaged over the days in use.
+    const bars = hours.map((t, i) => [String(i).padStart(2, '0') + ':00', t]);
+    const active = [...days.values()].filter((t) => t.tokens).length;
+    h += buildHist([...bars.slice(6), ...bars.slice(0, 6)], 'hour', active || 1);
+  } else if (histMode === 'project') {
+    const bars = [...projects].sort((a, b) => b[1].tokens - a[1].tokens).slice(0, 16);
+    h += buildHist(
+      bars.map(([pi, t]) => [data.projects[pi].name, t]),
+      'project'
+    );
   } else {
-    h += buildHist(histMode === 'project' ? byProjectMap : byDay, histMode, CATS_TOKENS);
+    h += buildHist([...days].sort((a, b) => (a[0] < b[0] ? -1 : 1)).slice(-120), 'day');
   }
   h += '</div>';
-  h +=
-    '<div class="chart-panel heat-panel"><h3>activity</h3>' +
-    buildHeatmap(byDay, maxDayTokens) +
-    '</div>';
+  h += '<div class="chart-panel heat-panel"><h3>activity</h3>' + buildHeatmap(days) + '</div>';
   h += '</div>';
 
   // Breakdown tables — rendered through the unified buildTable so they
@@ -2421,62 +2022,28 @@ function rDash() {
 
   // By model. Always shown — even a single-session scope can split
   // into multiple models if the session used more than one.
-  const modelRows = Object.entries(byModel).map(([m, d]) => ({
-    date: d.lastActive,
-    identity: m,
-    sessions: cs != null ? null : d.sessions,
-    messages: d.msgs,
-    tokens: d.tokens,
-    cost: d.cost,
-    duration: d.duration,
-    breakdown: {
-      input: d.input,
-      output: d.output,
-      cache_read: d.cache_read,
-      cache_create: d.cache_create,
-    },
-    costBreakdown: {
-      input: d.cost_input,
-      output: d.cost_output,
-      cache_read: d.cost_cache_read,
-      cache_create: d.cost_cache_create,
-    },
-    dataModel: m,
+  const modelRows = [...models].map(([m, t]) => ({
+    ...t,
+    date: t.last,
+    identity: modelName(m),
+    sessions: cs != null ? null : t.sessions,
+    messages: null,
+    duration: null,
+    dataModel: modelName(m),
   }));
   h += '<h2>by model</h2>' + buildTable('dashByModel', 'Models', modelRows);
 
   // By session — only meaningful when more than one session can show
   // up. Hidden under session scope.
   if (cs == null) {
-    const sessionRows = allSessions.map((ref) => sessionRow(ref, true));
+    const sessionRows = sessions.map((ref) => sessionRow(ref, true));
     h += '<h2>by session</h2>' + buildTable('dashBySession', 'Sessions', sessionRows);
   }
 
   // By project — only meaningful at universal scope. Hidden under
   // project or session scope (both reduce to a single row).
   if (cp == null) {
-    const projectRows = byProject.map((p) => ({
-      date: p.lastActive,
-      identity: p.name,
-      sessions: p.sessions,
-      messages: p.msgs,
-      tokens: p.tokens,
-      cost: p.cost,
-      duration: p.duration,
-      breakdown: {
-        input: p.input,
-        output: p.output,
-        cache_read: p.cache_read,
-        cache_create: p.cache_create,
-      },
-      costBreakdown: {
-        input: p.cost_input,
-        output: p.cost_output,
-        cache_read: p.cost_cache_read,
-        cache_create: p.cost_cache_create,
-      },
-      click: 'oP(' + p.pi + ')',
-    }));
+    const projectRows = [...projects].map(projectRow);
     h += '<h2>by project</h2>' + buildTable('dashByProject', 'Projects', projectRows);
   }
 
@@ -2484,61 +2051,34 @@ function rDash() {
   M.innerHTML = h;
 }
 
-function buildHeatmap(byDay, maxTokens) {
-  // Grid is anchored to UTC midnights: byDay keys are UTC day strings
-  // (daily rows / started_at prefixes), so the cell keys must be UTC
-  // too — local midnight would shift every key by a day for UTC+
-  // viewers and silently drop the current UTC day's activity.
+// The last 53 weeks, one column each, ending with the current one.
+function buildHeatmap(days) {
   const today = new Date();
-  const dayMs = 86400000;
-  const end = new Date(today);
-  end.setUTCHours(0, 0, 0, 0);
-  const startOff = end.getUTCDay();
-  const start = new Date(end.getTime() - (52 * 7 + startOff) * dayMs);
-
-  // Fall back to scanning byDay if caller didn't pre-compute the max.
-  if (maxTokens == null) {
-    maxTokens = 0;
-    for (const k in byDay) {
-      if (byDay[k].tokens > maxTokens) maxTokens = byDay[k].tokens;
-    }
-  }
+  const maxTokens = Math.max(...[...days.values()].map((t) => t.tokens));
+  // By calendar, not by adding 24 hours: clock changes make those differ.
+  const dayAt = (i) =>
+    localDay(
+      new Date(today.getFullYear(), today.getMonth(), today.getDate() - today.getDay() - 52 * 7 + i)
+    );
 
   let h =
     '<div class="heatmap-wrap"><div class="heatmap" role="group" aria-label="daily activity — arrows move, enter filters to that day">';
-  // Pre-build YYYY-MM-DD strings for the 53*7 cells in one UTC pass.
-  // toISOString() is expensive; compute it once per cell up-front.
-  const keys = new Array(53 * 7);
-  const cur = new Date(start);
-  for (let i = 0; i < keys.length; i++) {
-    keys[i] = cur.toISOString().slice(0, 10);
-    cur.setTime(cur.getTime() + dayMs);
-  }
-  let idx = 0;
 
   for (let w = 0; w < 53; w++) {
     h += '<div class="heatmap-col">';
     for (let d = 0; d < 7; d++) {
-      const key = keys[idx++];
-      const data = byDay[key];
+      const key = dayAt(w * 7 + d);
+      const t = days.get(key);
       let lvl = '';
-      if (data) {
-        const ratio = maxTokens > 0 ? data.tokens / maxTokens : 0;
+      if (t) {
+        const ratio = maxTokens > 0 ? t.tokens / maxTokens : 0;
         if (ratio > 0.75) lvl = ' l4';
         else if (ratio > 0.4) lvl = ' l3';
         else if (ratio > 0.15) lvl = ' l2';
         else lvl = ' l1';
       }
-      const tip = data
-        ? key +
-          '|' +
-          ft(data.tokens) +
-          ' tok|' +
-          ft(data.msgs) +
-          ' msgs|' +
-          data.sessions +
-          ' sessions|' +
-          fc(data.cost)
+      const tip = t
+        ? key + '|' + ft(t.tokens) + ' tok|' + t.sessions + ' sessions|' + fc(t.cost)
         : key + '|no activity';
       // Only active days rove; 371 mostly-empty stops is not navigation.
       h +=
@@ -2549,9 +2089,9 @@ function buildHeatmap(byDay, maxTokens) {
         '" data-day="' +
         key +
         '"' +
-        (data
+        (t
           ? ' role="button" tabindex="-1" aria-label="' +
-            esc(key + ', ' + ft(data.tokens) + ' tokens, ' + data.sessions + ' sessions') +
+            esc(key + ', ' + ft(t.tokens) + ' tokens, ' + t.sessions + ' sessions') +
             '"'
           : ' aria-hidden="true"') +
         '></div>';
@@ -2594,14 +2134,14 @@ const CATS_TOKENS = [
 ];
 
 // Pie/donut with mode-aware slice sizing.
-//   mode='model' — data is {model: {cost, tokens, ...}}, slices sized by cost
-//   mode='tool'  — data is {tool_name: count}, slices sized by count
+//   mode='model' — slices are [model, cost]
+//   mode='tool'  — slices are [tool_name, number of calls]
 // Legend column widths stay fixed (grid) so the pct/value align across
 // rows regardless of label length.
-function buildPie(data, mode) {
+function buildPie(slices, mode) {
   const isTool = mode === 'tool';
-  const entries = Object.entries(data)
-    .map(([k, v]) => ({ k, value: isTool ? v : v.cost || 0, extra: v }))
+  const entries = slices
+    .map(([k, value]) => ({ k, value }))
     .filter((e) => e.value > 0)
     .sort((a, b) => b.value - a.value);
   const total = entries.reduce((a, e) => a + e.value, 0);
@@ -2730,36 +2270,14 @@ function fmtY(n) {
 //
 // y-axis: one label per decade between 1K and niceMax (thinned to ~5).
 // x-axis: rotated MM-DD every ~12th group (+ last).
-function buildHist(data, mode, cats) {
-  const entries = Object.entries(data);
-  if (!entries.length) return emptyState('no data');
-  // Day: chronological, cap last 120. Project: total-token desc, top
-  // 30. Time: numeric hour 0..23 sort.
-  if (mode === 'project') {
-    entries.sort((a, b) => {
-      const sum = (o) => cats.reduce((a, c) => a + (o[c.key] || 0), 0);
-      return sum(b[1]) - sum(a[1]);
-    });
-  } else if (mode === 'hour') {
-    // Rotate so the day starts at 06:00 (typical wake/work time).
-    // Hours < 6 wrap to the end.
-    const rot = (h) => (h - 6 + 24) % 24;
-    entries.sort((a, b) => rot(Number(a[0])) - rot(Number(b[0])));
-  } else {
-    entries.sort((a, b) => (a[0] < b[0] ? -1 : 1));
-  }
-  const show =
-    mode === 'project'
-      ? entries.slice(0, 16)
-      : mode === 'day' && entries.length > 120
-        ? entries.slice(-120)
-        : entries;
+//
+// `show` is [label, tally] pairs in display order; each figure is divided
+// by `per`.
+function buildHist(show, mode, per = 1) {
+  if (!show.length) return emptyState('no data');
+  const cats = CATS_TOKENS;
   const labelFor =
-    mode === 'day'
-      ? (k) => k.slice(5)
-      : mode === 'hour'
-        ? (k) => String(k).padStart(2, '0') + ':00'
-        : (k) => (k.length > 18 ? k.slice(0, 17) + '…' : k);
+    mode === 'day' ? (k) => k.slice(5) : (k) => (k.length > 18 ? k.slice(0, 17) + '…' : k);
 
   const PAD_L = 52,
     PAD_R = 10,
@@ -2785,7 +2303,7 @@ function buildHist(data, mode, cats) {
   show.forEach((e) => {
     const v = e[1];
     cats.forEach((c) => {
-      const h = v[c.key] || 0;
+      const h = v[c.key] / per;
       if (h > maxSeg) maxSeg = h;
     });
   });
@@ -2880,7 +2398,7 @@ function buildHist(data, mode, cats) {
       v = entry[1];
     const gx = PAD_L + i * (groupW + dayGap);
     cats.forEach((cat, j) => {
-      const h = v[cat.key] || 0;
+      const h = v[cat.key] / per;
       const bh = barPx(h);
       if (bh <= 0) return;
       const bx = gx + j * (subW + subGap);
@@ -2918,24 +2436,17 @@ function buildHist(data, mode, cats) {
         '</text>';
     }
 
-    // Tooltip: one line per category, plus total + (cost if available).
-    const hdr = mode === 'hour' ? String(k).padStart(2, '0') + ':00' : k;
-    let total = 0;
-    const catLines = cats.map((c) => {
-      const h = v[c.key] || 0;
-      total += h;
-      return c.label + ': ' + ft(Math.round(h));
-    });
-    let tip = hdr + '|' + catLines.join('|') + '|total: ' + ft(Math.round(total));
-    if (v.cost != null) tip += '|cost: ' + fc(v.cost);
-    else if (v._cost != null) tip += '|cost: ' + fc(v._cost);
+    // Tooltip: one line per category, then the total and its cost.
+    const total = ft(Math.round(v.tokens / per));
+    const catLines = cats.map((c) => c.label + ': ' + ft(Math.round(v[c.key] / per)));
+    const tip = [k, ...catLines, 'total: ' + total, 'cost: ' + fc(v.cost / per)].join('|');
     // Only day bars are click-to-filter, so only they are focusable.
     const clickAttr =
       mode === 'day'
         ? ' data-day="' +
           k +
           '" role="button" tabindex="-1" aria-label="' +
-          esc(k + ', ' + ft(Math.round(total)) + ' tokens') +
+          esc(k + ', ' + total + ' tokens') +
           '"'
         : '';
     svg +=
@@ -2965,8 +2476,7 @@ function buildHist(data, mode, cats) {
     })
     .join('');
   const scalePart = histLog ? 'log₁₀ · ≥1K' : 'linear';
-  // Hour mode buckets by UTC (matches the day/heatmap keys) — say so.
-  const prefix = mode === 'hour' ? 'avg/day · UTC · ' : '';
+  const prefix = mode === 'hour' ? 'avg/day · ' : '';
   const toggle =
     '<button class="pbtn hist-log-toggle" onclick="toggleHistLog()" title="toggle log/linear scale (L)">' +
     prefix +
@@ -3022,7 +2532,7 @@ document.addEventListener('mouseout', (e) => {
 });
 
 // Single delegated click handler:
-//   1. Resume button → copy `claude -r <id>` to the clipboard.
+//   1. Resume button → copy its command to the clipboard.
 //   2. Dropdown button → toggle its menu (close any others).
 //   3. Dropdown item → select, update label, dispatch by data-drop id.
 //   4. Elsewhere → close any open menus.

@@ -104,15 +104,13 @@ function shq(p) {
   return "'" + String(p == null ? '' : p).replace(/'/g, "'\\''") + "'";
 }
 
-// Shell command that resumes a session. `claude -r` resolves against the
-// project derived from the shell's cwd, so another project's session
-// needs a `cd` first; and a subagent transcript isn't resumable itself —
-// `resume_id` carries its parent's id.
+// Shell command that reopens a session, or null for one that can't be.
+// `resume` is the argv web.rs gives; agents look a session up under the
+// working directory, so another project's needs a `cd` first.
 function resumeCmd(s) {
-  const id = (s && (s.resume_id || s.id)) || '';
-  const base = 'claude -r ' + id;
-  const cwd = s && s.cwd;
-  return cwd ? 'cd ' + shq(cwd) + ' && ' + base : base;
+  if (!s.resume) return null;
+  const argv = s.resume.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : shq(a))).join(' ');
+  return s.cwd ? 'cd ' + shq(s.cwd) + ' && ' + argv : argv;
 }
 
 // Currency formatter — mirrors Rust `write_cost` (report/fmt.rs)
@@ -129,11 +127,11 @@ function fc(n) {
   return sign + dol + '.' + String(abs % 100).padStart(2, '0');
 }
 
-// "Mon D HH:MM" date with the day right-padded by &nbsp; so single-
+// "Mon D HH:MM" local time, the day right-padded by &nbsp; so single-
 // and double-digit days line up in a monospace column.
-function fd(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
+function fd(when) {
+  if (!when) return '';
+  const d = new Date(when);
   const mo = d.toLocaleString('en', { month: 'short' });
   const day = d.getDate();
   const hh = String(d.getHours()).padStart(2, '0');
@@ -168,13 +166,6 @@ function fdur(ms) {
   if (h < 24) return h + 'h ' + (m % 60) + 'm';
   const d = Math.floor(h / 24);
   return d + 'd ' + (h % 24) + 'h';
-}
-
-function durMs(s) {
-  if (!s || !s.started_at || !s.ended_at) return 0;
-  const a = Date.parse(s.started_at),
-    b = Date.parse(s.ended_at);
-  return isFinite(a) && isFinite(b) && b > a ? b - a : 0;
 }
 
 // Case-insensitive pattern for any of `needles`, or null without one.
@@ -255,83 +246,149 @@ function dn(s) {
   return s.summary || s.first_user_msg || s.id;
 }
 
-// YYYY-MM-DD prefix of an ISO string, or null if too short to be valid.
-function dayStr(iso) {
-  return iso && iso.length >= 10 ? iso.slice(0, 10) : null;
+// ── Days ──
+//
+// A day is a "YYYY-MM-DD" string in the browser's timezone, everywhere:
+// filters, charts and labels name the same span of time.
+function localDay(ms) {
+  const d = new Date(ms);
+  const two = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate());
+}
+// Unix seconds at which `day` begins, or the day `plus` days after it. By
+// calendar, since a day with a clock change isn't 24 hours.
+function dayStart(day, plus = 0) {
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(y, m - 1, d + plus).getTime() / 1000;
 }
 
-// Fresh heatmap bucket. Populated in two passes: session/msg counts are
-// added in the session loop (keyed on `started_at`), then tokens + cost
-// are added from DAILY rows (keyed per-message UTC day).
-function emptyDay() {
+// ── Usage ──
+//
+// Every figure in the app is a sum over usage rows, laid out by web.rs:
+//   [slot, model, input, output, cache_read, cache_create,
+//    cost_input, cost_output, cost_cache_read, cost_cache_create]
+// `slot` is the unix time of the quarter hour they fall in, `model` a
+// position in index.json's models, -1 when unknown.
+function newTally() {
   return {
+    sessions: 0,
+    messages: 0,
+    duration: 0,
     tokens: 0,
     input: 0,
     output: 0,
     cache_read: 0,
     cache_create: 0,
     cost: 0,
-    msgs: 0,
-    sessions: 0,
+    cost_input: 0,
+    cost_output: 0,
+    cost_cache_read: 0,
+    cost_cache_create: 0,
+    last: 0, // latest activity, in ms
   };
 }
-
-// Lift an IndexSession's per-type token counts into the canonical
-// shape used by every list-view row (breakdown tooltip + row.tokens sum).
-function tokenParts(s) {
-  const input = s.total_input_tokens || 0;
-  const output = s.total_output_tokens || 0;
-  const cache_read = s.total_cache_read || 0;
-  const cache_create = s.total_cache_create || 0;
-  return {
-    input,
-    output,
-    cache_read,
-    cache_create,
-    sum: input + output + cache_read + cache_create,
-  };
+function addRow(t, row) {
+  const [, , input, output, cache_read, cache_create, ci, co, ccr, ccc] = row;
+  t.tokens += input + output + cache_read + cache_create;
+  t.input += input;
+  t.output += output;
+  t.cache_read += cache_read;
+  t.cache_create += cache_create;
+  t.cost += ci + co + ccr + ccc;
+  t.cost_input += ci;
+  t.cost_output += co;
+  t.cost_cache_read += ccr;
+  t.cost_cache_create += ccc;
+}
+function addTally(t, other) {
+  for (const k in t) t[k] = k === 'last' ? Math.max(t.last, other.last) : t[k] + other[k];
 }
 
-function costParts(s) {
-  return {
-    input: s.cost_input || 0,
-    output: s.cost_output || 0,
-    cache_read: s.cost_cache_read || 0,
-    cache_create: s.cost_cache_create || 0,
-  };
-}
-
-// Tooltip strings. Pipe-separated so the mouseover handler can split
-// them into the existing multi-line tooltip component.
-function tokTip(b) {
-  if (!b) return '';
-  return (
-    'Tokens|input: ' +
-    ft(b.input || 0) +
-    '|output: ' +
-    ft(b.output || 0) +
-    '|cache-read: ' +
-    ft(b.cache_read || 0) +
-    '|cache-write: ' +
-    ft(b.cache_create || 0)
-  );
-}
-
-// Cost cell tooltip. When a per-token-type breakdown is available
-// (rows that carry `costBreakdown`), show the real dollar split.
-// Otherwise fall back to per-session / per-message / per-1M-tok
-// averages so aggregate rows still get useful context.
-function costTip(cost, sessions, msgs, tokens, cb) {
-  const lines = ['Cost'];
-  if (cb) {
-    lines.push('input: ' + fc(cb.input || 0));
-    lines.push('output: ' + fc(cb.output || 0));
-    lines.push('cache-read: ' + fc(cb.cache_read || 0));
-    lines.push('cache-write: ' + fc(cb.cache_create || 0));
-  } else {
-    if (sessions > 0) lines.push('per session: ' + fc(cost / sessions));
-    if (msgs > 0) lines.push('per message: ' + fc(cost / msgs));
-    if (tokens > 0) lines.push('per 1M tok: ' + fc((cost * 1e6) / tokens));
+// The sessions of `refs` that began or used something under the filter, each
+// with the usage rows that pass and their tally. `from` and `to` are unix
+// seconds, `to` exclusive; `models` a Set of positions, or null for any —
+// only usage has a model, so beginning doesn't count when they are given.
+function selectSessions(refs, { from, to, models }) {
+  const inRange = (secs) => secs >= from && secs < to;
+  const everything = from === -Infinity && to === Infinity && !models;
+  const out = [];
+  for (const ref of refs) {
+    const { usage, msg_count } = ref.s;
+    const rows = everything
+      ? usage
+      : usage.filter((r) => inRange(r[0]) && (!models || models.has(r[1])));
+    const began = !models && inRange(ref.start / 1000);
+    if (!everything && !rows.length && !began) continue;
+    const tally = newTally();
+    for (const r of rows) addRow(tally, r);
+    tally.sessions = 1;
+    tally.messages = msg_count;
+    tally.duration = Math.max(0, ref.end - ref.start) || 0;
+    tally.last = ref.end || ref.start || 0;
+    out.push({ ...ref, rows, began, tally });
   }
-  return lines.join('|');
+  return out;
+}
+
+// Group what `selectSessions` returned. `projects` and `models` are keyed by
+// position, `days` by day, `hours` by hour of the day. A session counts in
+// each model it used and each day it began or used something; its messages
+// and duration belong to no one of those, so only `total` and `projects`
+// have them.
+function rollup(selected) {
+  const total = newTally(),
+    projects = new Map(),
+    models = new Map(),
+    days = new Map(),
+    hours = Array.from({ length: 24 }, newTally),
+    tools = new Map();
+  const at = (map, key) => {
+    let t = map.get(key);
+    if (!t) map.set(key, (t = newTally()));
+    return t;
+  };
+  const dates = new Map(); // slot → [day, hour]: Date is slow, slots repeat
+  for (const { s, pi, start, rows, began, tally } of selected) {
+    addTally(total, tally);
+    addTally(at(projects, pi), tally);
+    const touched = new Set();
+    for (const row of rows) {
+      const ms = row[0] * 1000;
+      let date = dates.get(ms);
+      if (!date) dates.set(ms, (date = [localDay(ms), new Date(ms).getHours()]));
+      const m = at(models, row[1]),
+        d = at(days, date[0]);
+      addRow(m, row);
+      addRow(d, row);
+      addRow(hours[date[1]], row);
+      m.last = Math.max(m.last, ms);
+      touched.add(m).add(d);
+    }
+    if (began) touched.add(at(days, localDay(start)));
+    for (const t of touched) t.sessions++;
+    for (const [tool, n] of Object.entries(s.tool_counts))
+      tools.set(tool, (tools.get(tool) || 0) + n);
+  }
+  return { total, projects, models, days, hours, tools };
+}
+
+// Tooltips for a tally's token and cost cells. Pipe-separated so the
+// mouseover handler can split them into its lines.
+function tokTip(t) {
+  return [
+    'Tokens',
+    'input: ' + ft(t.input),
+    'output: ' + ft(t.output),
+    'cache-read: ' + ft(t.cache_read),
+    'cache-write: ' + ft(t.cache_create),
+  ].join('|');
+}
+function costTip(t) {
+  return [
+    'Cost',
+    'input: ' + fc(t.cost_input),
+    'output: ' + fc(t.cost_output),
+    'cache-read: ' + fc(t.cost_cache_read),
+    'cache-write: ' + fc(t.cost_cache_create),
+  ].join('|');
 }

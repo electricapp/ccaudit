@@ -4,7 +4,13 @@
 // mode is on by default in module scripts but our app.js is loaded as
 // a classic <script>, so we declare globals explicitly via `sourceType:
 // 'script'` and the `globals` package.
+import { readFileSync } from 'node:fs';
 import globals from 'globals';
+
+const util = readFileSync(new URL('./src/web/util.js', import.meta.url), 'utf8');
+const utilGlobals = Object.fromEntries(
+  [...util.matchAll(/^function (\w+)/gm)].map(([, name]) => [name, 'readonly'])
+);
 
 export default [
   {
@@ -21,28 +27,9 @@ export default [
         // when app.js is opened straight from disk, hence the `typeof`
         // guard at its only use.
         CCAUDIT_REBIND: 'readonly',
-        // Functions defined in src/web/util.js. That file is
-        // concatenated ahead of app.js in the generated script block,
-        // so these end up as runtime globals — eslint needs to be told.
-        slugify: 'readonly',
-        ft: 'readonly',
-        fc: 'readonly',
-        fd: 'readonly',
-        esc: 'readonly',
-        fdur: 'readonly',
-        durMs: 'readonly',
-        hl: 'readonly',
-        dn: 'readonly',
-        dayStr: 'readonly',
-        emptyDay: 'readonly',
-        tokenParts: 'readonly',
-        costParts: 'readonly',
-        tokTip: 'readonly',
-        costTip: 'readonly',
-        tokenize: 'readonly',
-        lowerBound: 'readonly',
-        shq: 'readonly',
-        resumeCmd: 'readonly',
+        // util.js is concatenated ahead of app.js in the generated script
+        // block, so its functions are globals here.
+        ...utilGlobals,
       },
     },
     rules: {
@@ -56,7 +43,7 @@ export default [
           args: 'none',
           caughtErrors: 'none',
           varsIgnorePattern:
-            '^(_|o[A-Z]|r[A-Z]|crumb|setDateRange|setDetail|setHistMode|setPieMode|toggleHistLog|toggleKind|toggleCompact|setSingleDay|goBack)',
+            '^(_|o[A-Z]|r[A-Z]|crumb|setDateRange|setHistMode|setPieMode|toggleHistLog|toggleKind|toggleCompact|setSingleDay|goBack)',
         },
       ],
       'no-undef': 'error',
