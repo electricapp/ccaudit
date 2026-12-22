@@ -380,8 +380,8 @@ jobs:
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
       - name: Install cargo-audit + cargo-deny (version-pinned)
         run: |
-          cargo install cargo-audit@0.21.2 --locked
-          cargo install cargo-deny@0.19.5 --locked
+          cargo install cargo-audit@0.23.0 --locked
+          cargo install cargo-deny@0.22.3 --locked
       - run: cargo audit --deny warnings
       - run: cargo audit --deny yanked
       - run: cargo deny check --config deny.toml

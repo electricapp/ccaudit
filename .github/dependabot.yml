@@ -1,17 +1,16 @@
 version: 2
+# Releases wait seven days before they are proposed: most bad ones are
+# pulled within hours. Security updates are exempt.
 updates:
   # Rust dependencies (Cargo.toml / Cargo.lock).
   - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     labels: ["dependencies", "rust"]
-    ignore:
-      # bincode 3.0 is a full rewrite with a new API and changed on-disk
-      # format; on-disk cache migration deferred. Allow minor/patch.
-      - dependency-name: "bincode"
-        update-types: ["version-update:semver-major"]
 
   # Web-asset dev tooling (eslint / prettier / stylelint pinned in
   # the top-level package.json).
@@ -19,6 +18,8 @@ updates:
     directory: "/"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     labels: ["dependencies", "npm"]
 
@@ -28,6 +29,8 @@ updates:
     directory: "/npm/ccaudit"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     labels: ["dependencies", "npm"]
 
@@ -36,6 +39,8 @@ updates:
     directory: "/pypi/ccaudit"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     labels: ["dependencies", "python"]
 
@@ -45,5 +50,7 @@ updates:
     directory: "/"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     labels: ["dependencies", "actions"]
