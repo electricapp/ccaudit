@@ -6,13 +6,13 @@
 // about are `session_meta`, `turn_context`, `response_item`, and the
 // `event_msg` whose inner `payload.type == "token_count"` carries usage.
 
-use super::{
-    ParsedLine, ParsedSession, Pricing, Source, SourceFile, day_from_ts, fnv1a, path_hash,
-};
+use super::{ParsedLine, ParsedSession, Source, SourceFile, path_hash};
+use crate::usage::{Pricing, Tokens};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -48,34 +48,24 @@ impl Source for Codex {
     }
 
     fn project_key(&self, _path: &Path, cwd: Option<&str>) -> String {
-        // Rollouts live under `~/.codex/sessions/YYYY/MM/DD/`, so the
-        // directory records when a session ran, not what it was about.
-        // The `session_meta` cwd is the only real project signal;
-        // sessions missing one share a single bucket rather than
-        // fragmenting into one project per calendar day.
+        // Rollouts live under `~/.codex/sessions/YYYY/MM/DD/`: the path
+        // says when a session ran, not what it was about.
         cwd.unwrap_or("unknown").to_owned()
     }
 
-    fn base_price(&self, model: Option<&str>) -> &Pricing {
-        // `model` first so `price(None)` never forces the LiteLLM table
-        // load — see the matching note in `ClaudeCode::price`.
-        let Some(name) = model else {
-            return &super::UNKNOWN_PRICING;
-        };
-        if let Some(lookup) = super::prices::get() {
-            let candidates = openai_name_candidates(name);
-            if let Some(p) = lookup.lookup(&candidates) {
-                return p;
-            }
-        }
-        if let Some(p) = super::prices::builtin_price(name) {
-            return p;
-        }
-        if let Some(p) = codex_known(name) {
-            return p;
-        }
-        super::note_model_resolution(name, super::Resolution::Unknown);
-        &super::UNKNOWN_PRICING
+    fn project_name(&self, key: &str, _cwds: &BTreeSet<&str>) -> String {
+        super::prettify_cwd(key)
+    }
+
+    fn resume_command(&self, session: &crate::parse::Session) -> Option<Vec<String>> {
+        Some(vec!["codex".into(), "resume".into(), session.id.clone()])
+    }
+
+    fn base_price(&self, model: &str) -> Option<&Pricing> {
+        super::prices::get()
+            .and_then(|table| table.lookup(&openai_name_candidates(model)))
+            .or_else(|| super::prices::builtin_price(model))
+            .or_else(|| codex_known(model))
     }
 
     fn normalize_model<'a>(&self, model: &'a str) -> Cow<'a, str> {
@@ -209,29 +199,10 @@ struct TurnContextPayload {
 }
 
 #[derive(Deserialize)]
-struct ResponseItemPayload {
-    role: Option<String>,
-    content: Option<Vec<ResponseContent>>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ResponseContent {
-    InputText {
-        text: String,
-    },
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum EventMsgPayload {
     TokenCount {
         info: Option<TokenUsageInfo>,
-    },
-    UserMessage {
-        message: Option<String>,
     },
     #[serde(other)]
     Other,
@@ -252,181 +223,97 @@ struct TokenUsage {
     output_tokens: i64,
 }
 
-/// Identity of one `last_token_usage` triple.
+/// The API calls behind a rollout's `token_count` events.
 ///
-/// Codex re-emits an unchanged triple on rate-limit-only updates
-/// (upstream #14489). Both passes over a rollout — the cache one below
-/// and the transcript one further down — must skip exactly the same
-/// events, or the browser's hour histogram would out-count the usage
-/// report built from the cache. Sharing the hash is what guarantees it.
-fn usage_hash(uncached: u64, cached: u64, output: u64) -> u64 {
-    let mut buf = [0u8; 24];
-    buf[0..8].copy_from_slice(&uncached.to_le_bytes());
-    buf[8..16].copy_from_slice(&cached.to_le_bytes());
-    buf[16..24].copy_from_slice(&output.to_le_bytes());
-    fnv1a(&buf)
+/// Codex emits the event again, unchanged, on rate-limit-only updates
+/// (upstream #14489), so one that repeats the last under the same model is
+/// not another call. Rollouts carry no message ids to tell calls apart by:
+/// two that differ can report equal counts, so only consecutive repeats
+/// are dropped.
+#[derive(Default)]
+struct Calls {
+    model: Option<String>,
+    last: Option<Tokens>,
+}
+
+impl Calls {
+    fn set_model(&mut self, model: String) {
+        if self.model.as_ref() != Some(&model) {
+            self.last = None;
+        }
+        self.model = Some(model);
+    }
+
+    /// The usage of the call `payload` reports, if it reports a new one.
+    fn next(&mut self, payload: Option<&RawValue>) -> Option<Tokens> {
+        let EventMsgPayload::TokenCount { info } = payload_as(payload)? else {
+            return None;
+        };
+        let u = info?.last_token_usage;
+        let count = |n: i64| u64::try_from(n).unwrap_or(0);
+        // Codex counts cached tokens as input too. Cache writes are billed
+        // as input, so there is nothing to report for them.
+        let cache_read = count(u.cached_input_tokens);
+        let tokens = Tokens {
+            input: count(u.input_tokens).saturating_sub(cache_read),
+            output: count(u.output_tokens),
+            cache_read,
+            ..Tokens::default()
+        };
+        (self.last.replace(tokens) != Some(tokens)).then_some(tokens)
+    }
+}
+
+/// Call `f` with each line of `data` that is a rollout record.
+fn for_each_record(data: &[u8], mut f: impl FnMut(&RolloutLine<'_>)) {
+    for raw in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        if let Ok(line) = serde_json::from_slice(raw) {
+            f(&line);
+        }
+    }
 }
 
 fn parse_codex_session(src: &SourceFile) -> Option<ParsedSession> {
-    // Slurp the whole file — Codex sessions are small (typically <1 MB
-    // even for long runs) so a single read beats line-by-line BufReader
-    // (no per-line String alloc, fewer syscalls).
     let data = fs::read(&src.path).ok()?;
-
-    let mut session_id = src
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let mut started_at: Option<DateTime<Utc>> = None;
-    let mut cwd: Option<String> = None;
-    let mut current_model: Option<String> = None;
-    let mut session_model: Option<String> = None;
-    let mut first_user_msg: Option<String> = None;
-
-    let mut lines: Vec<ParsedLine> = Vec::new();
-    let mut ts_unix: Vec<i64> = Vec::new();
-    // Codex re-emits an unchanged `last_token_usage` on rate-limit-only
-    // updates (upstream issue #14489). Skip consecutive duplicates.
-    let mut last_token_hash: Option<u64> = None;
-
-    for raw in data.split(|&b| b == b'\n') {
-        if raw.is_empty() {
-            continue;
-        }
-        let Ok(line) = serde_json::from_slice::<RolloutLine>(raw) else {
-            continue;
-        };
+    let mut s = ParsedSession::default();
+    let mut calls = Calls::default();
+    for_each_record(&data, |line| {
+        let ts = line.timestamp.timestamp();
         match line.kind.as_ref() {
             "session_meta" => {
-                let Some(p) = payload_as::<SessionMetaPayload>(line.payload) else {
-                    continue;
-                };
-                session_id = p.id;
-                cwd = p.cwd;
-                if started_at.is_none() {
-                    started_at = Some(line.timestamp);
+                if let Some(p) = payload_as::<SessionMetaPayload>(line.payload) {
+                    s.cwd = p.cwd;
+                    s.started_ts = s.started_ts.or(Some(ts));
                 }
             }
             "turn_context" => {
-                let Some(p) = payload_as::<TurnContextPayload>(line.payload) else {
-                    continue;
-                };
-                if let Some(m) = p.model {
-                    if session_model.is_none() {
-                        session_model = Some(m.clone());
-                    }
-                    // On a model switch, clear the consecutive-dup guard so
-                    // an identical token triple under a *different* model
-                    // isn't wrongly skipped.
-                    if current_model.as_deref() != Some(m.as_str()) {
-                        last_token_hash = None;
-                    }
-                    current_model = Some(m);
+                let context = payload_as::<TurnContextPayload>(line.payload);
+                if let Some(model) = context.and_then(|p| p.model) {
+                    let _ = s.model.get_or_insert_with(|| model.clone());
+                    calls.set_model(model);
                 }
             }
-            // Once first_user_msg is set, response_item payloads (the
-            // bulk of a rollout's bytes) are never deserialized at all.
-            "response_item" if first_user_msg.is_none() => {
-                let Some(p) = payload_as::<ResponseItemPayload>(line.payload) else {
-                    continue;
-                };
-                if p.role.as_deref() != Some("user") {
-                    continue;
-                }
-                if let Some(content) = p.content {
-                    for c in content {
-                        if let ResponseContent::InputText { text } = c {
-                            if !text.is_empty() && !text.starts_with('<') {
-                                first_user_msg = Some(text);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            "event_msg" => match payload_as::<EventMsgPayload>(line.payload) {
-                Some(EventMsgPayload::TokenCount { info: Some(info) }) => {
-                    let u = info.last_token_usage;
-                    let cached = u.cached_input_tokens.max(0) as u64;
-                    // Codex `input_tokens` includes cached; subtract for the
-                    // uncached-rate column.
-                    let total_input = u.input_tokens.max(0) as u64;
-                    let uncached = total_input.saturating_sub(cached);
-                    let output = u.output_tokens.max(0) as u64;
-                    // Local consecutive-dup guard ONLY: Codex re-emits an
-                    // identical `last_token_usage` on rate-limit-only updates
-                    // (upstream #14489), so skip a triple that exactly repeats
-                    // the previous one under the same model. We deliberately
-                    // emit `msg_id_hash: None` rather than hashing the triple
-                    // into a global message id — Codex has no real message ids,
-                    // and two genuinely distinct calls (other sessions, or
-                    // non-consecutive in this one) can share a token triple;
-                    // using it as a global dedup key silently undercounts them.
-                    let h = usage_hash(uncached, cached, output);
-                    if last_token_hash == Some(h) {
-                        continue;
-                    }
-                    last_token_hash = Some(h);
-                    lines.push(ParsedLine {
-                        day: day_from_ts(line.timestamp),
+            "event_msg" => {
+                if let Some(tokens) = calls.next(line.payload) {
+                    s.lines.push(ParsedLine {
+                        ts,
                         msg_id_hash: None,
-                        model: current_model.clone(),
-                        input: uncached.min(u64::from(u32::MAX)) as u32,
-                        output: output.min(u64::from(u32::MAX)) as u32,
-                        cache_read: cached.min(u64::from(u32::MAX)) as u32,
-                        cache_create: 0,
-                        cache_create_1h: 0,
+                        model: calls.model.clone(),
+                        tokens,
                     });
-                    ts_unix.push(line.timestamp.timestamp());
                 }
-                Some(EventMsgPayload::UserMessage { message: Some(m) })
-                    if first_user_msg.is_none() && !m.is_empty() && !m.starts_with('<') =>
-                {
-                    first_user_msg = Some(m);
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
-    }
-
-    let display_name = first_user_msg
-        .as_deref()
-        .map(super::sanitize_control)
-        .unwrap_or_else(|| session_id.clone());
-
-    let project_name = cwd.as_deref().map(super::prettify_cwd);
-
-    // Fall back to the first billable line's timestamp when the
-    // `session_meta` line is missing/truncated, so the cache doesn't sort
-    // this session to `i64::MIN` (the chronological front) at build time.
-    let started_at = started_at.or_else(|| {
-        ts_unix
-            .first()
-            .and_then(|&t| DateTime::from_timestamp(t, 0))
     });
-
-    Some(ParsedSession {
-        path_hash: src.path_hash,
-        mtime: src.mtime,
-        size: src.size,
-        started_at,
-        session_model,
-        display_name,
-        session_id,
-        project_name,
-        lines,
-        ts_unix,
-        resume: None,
-    })
+    // A truncated log can lack its `session_meta`.
+    s.started_ts = s.started_ts.or_else(|| s.lines.first().map(|l| l.ts));
+    Some(s)
 }
 
 // ── Transcript parsing (session browser) ──
 //
-// `parse_codex_session` above feeds the aggregation cache and reads only
-// what the token columns need. The TUI and web transcript views want the
+// `parse_codex_session` above reads only what the token columns need. The TUI and web transcript views want the
 // conversation itself, so this second pass maps Codex's `response_item`
 // payloads onto the canonical `parse::Message` shape.
 //
@@ -596,7 +483,7 @@ fn push_item(
 }
 
 fn parse_codex_messages(path: &Path) -> Option<crate::parse::Session> {
-    use crate::parse::{Message, MessageKind, Session, TokenUsage};
+    use crate::parse::{Message, MessageKind, Session};
 
     // Fingerprint BEFORE the read: an append racing the parse must leave
     // the per-session cache entry stale, never stamp a fresh
@@ -614,16 +501,8 @@ fn parse_codex_messages(path: &Path) -> Option<crate::parse::Session> {
         fingerprint: Some(fingerprint),
         ..Session::default()
     };
-    let mut current_model: Option<String> = None;
-    let mut last_token_hash: Option<u64> = None;
-
-    for raw in data.split(|&b| b == b'\n') {
-        if raw.is_empty() {
-            continue;
-        }
-        let Ok(line) = serde_json::from_slice::<RolloutLine>(raw) else {
-            continue;
-        };
+    let mut calls = Calls::default();
+    for_each_record(&data, |line| {
         let ts = Some(line.timestamp);
         match line.kind.as_ref() {
             "session_meta" => {
@@ -631,84 +510,44 @@ fn parse_codex_messages(path: &Path) -> Option<crate::parse::Session> {
                     s.id = p.id;
                     s.cwd = p.cwd;
                 }
-                if s.started_at.is_none() {
-                    s.started_at = ts;
-                }
+                s.started_at = s.started_at.or(ts);
             }
             "turn_context" => {
-                let Some(m) = payload_as::<TurnContextPayload>(line.payload).and_then(|p| p.model)
-                else {
-                    continue;
-                };
-                if s.model.is_none() {
-                    s.model = Some(m.clone());
+                let context = payload_as::<TurnContextPayload>(line.payload);
+                if let Some(model) = context.and_then(|p| p.model) {
+                    let _ = s.model.get_or_insert_with(|| model.clone());
+                    calls.set_model(model);
                 }
-                // Mirrors the cache pass: on a model switch, clear the
-                // consecutive-duplicate guard so an identical triple
-                // under a *different* model isn't wrongly skipped.
-                if current_model.as_deref() != Some(m.as_str()) {
-                    last_token_hash = None;
-                }
-                current_model = Some(m);
             }
             "response_item" => {
                 if let Some(p) = payload_as::<ItemPayload>(line.payload) {
-                    push_item(&mut s, ts, current_model.as_deref(), &p);
+                    push_item(&mut s, ts, calls.model.as_deref(), &p);
                 }
             }
             "event_msg" => {
-                let Some(EventMsgPayload::TokenCount { info: Some(info) }) =
-                    payload_as::<EventMsgPayload>(line.payload)
-                else {
-                    continue;
+                let Some(tokens) = calls.next(line.payload) else {
+                    return;
                 };
-                let u = info.last_token_usage;
-                let cached = u.cached_input_tokens.max(0) as u64;
-                // Codex `input_tokens` includes cached; subtract for the
-                // uncached-rate column, exactly as the cache pass does.
-                let uncached = (u.input_tokens.max(0) as u64).saturating_sub(cached);
-                let output = u.output_tokens.max(0) as u64;
-                let h = usage_hash(uncached, cached, output);
-                if last_token_hash == Some(h) {
-                    continue;
-                }
-                last_token_hash = Some(h);
-                let usage = TokenUsage {
-                    input: uncached,
-                    output,
-                    cache_read: cached,
-                    // OpenAI bills cache writes at the input rate rather
-                    // than as a separate column, and has no second cache
-                    // TTL — see `GPT5`.
-                    cache_create: 0,
-                    cache_create_1h: 0,
-                };
-                // The count follows the API call it belongs to, so the
-                // tokens land on whatever that call just produced: the
-                // assistant message, or the `function_call` when the
-                // model went straight to a tool. Attaching to the tail
-                // instead of searching back for an assistant turn keeps
-                // multi-call tool loops (one count per call) on the
-                // right timestamps.
-                if matches!(s.messages.last(), Some(m) if m.tokens.is_none()) {
-                    if let Some(m) = s.messages.last_mut() {
-                        m.tokens = Some(usage);
-                    }
-                } else {
-                    s.messages.push(Message {
+                // The count follows the API call it belongs to, so it goes
+                // on whatever that call just produced: the assistant
+                // message, or the `function_call` when the model went
+                // straight to a tool.
+                match s.messages.last_mut() {
+                    Some(m) if m.tokens.is_none() => m.tokens = Some(tokens.into()),
+                    _ => s.messages.push(Message {
                         timestamp: ts,
                         kind: MessageKind::Assistant,
                         content: String::new(),
-                        tokens: Some(usage),
+                        tokens: Some(tokens.into()),
                         tool_name: None,
-                        model: current_model.clone(),
+                        model: calls.model.clone(),
                         message_id: None,
-                    });
+                    }),
                 }
             }
             _ => {}
         }
-    }
+    });
 
     s.msg_count = u32::try_from(s.messages.len()).unwrap_or(u32::MAX);
     // A truncated or missing `session_meta` would otherwise leave this
@@ -766,17 +605,20 @@ mod tests {
             size: meta.len(),
         };
         let s = parse_codex_session(&src).expect("parse");
-        assert_eq!(s.session_id, "abc-123");
-        assert_eq!(s.project_name.as_deref(), Some("code/cclog"));
-        assert_eq!(s.display_name, "hello world");
-        assert_eq!(s.session_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(s.cwd.as_deref(), Some("/Users/me/code/cclog"));
+        assert_eq!(s.model.as_deref(), Some("gpt-5.4"));
         // Two identical token_count events → one ParsedLine after dedup.
         assert_eq!(s.lines.len(), 1);
         let line = &s.lines[0];
-        assert_eq!(line.input, 800); // 1000 - 200 cached
-        assert_eq!(line.cache_read, 200);
-        assert_eq!(line.output, 500);
-        assert_eq!(line.cache_create, 0);
+        assert_eq!(
+            line.tokens,
+            Tokens {
+                input: 800, // 1000 - 200 cached
+                output: 500,
+                cache_read: 200,
+                ..Tokens::default()
+            }
+        );
         assert_eq!(line.model.as_deref(), Some("gpt-5.4"));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
@@ -916,9 +758,9 @@ mod tests {
             .fold((0, 0, 0), sum);
         let from_cache = cached.lines.iter().fold((0u64, 0u64, 0u64), |a, l| {
             (
-                a.0 + u64::from(l.input),
-                a.1 + u64::from(l.output),
-                a.2 + u64::from(l.cache_read),
+                a.0 + l.tokens.input,
+                a.1 + l.tokens.output,
+                a.2 + l.tokens.cache_read,
             )
         });
         assert_eq!(from_msgs, from_cache);

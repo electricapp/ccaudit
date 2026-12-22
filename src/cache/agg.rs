@@ -1,505 +1,382 @@
-// Aggregation: cache + filter + bucket → FxHashMap<BreakdownKey, BucketUsage>.
-//
-// Two paths:
-//   • UTC day/week/month → summed directly from pre-aggregated rows. No
-//     per-line walk, no dedup hashset, zero provider calls.
-//   • Everything else (session, block, non-UTC) → walks per-line data,
-//     skipping rows the build marked as cross-session duplicates and
-//     pricing each at the rates the cache was built with.
+// Usage rows → the rows of a report.
 
 use super::load::LoadedCache;
-use super::schema::LINE_DUPLICATE;
-use crate::source::{Source, day_to_date};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use super::schema::UsageRow;
+use crate::source::{Rate, Source, day_to_date};
+use crate::tz::Zone;
+use crate::usage::{ModelUsage, Usage};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 
-/// How an aggregation groups its rows.
-#[derive(Clone, Copy, Debug)]
+/// A provider and its cache.
+pub type SourceCache = (&'static dyn Source, LoadedCache);
+
+/// How a report groups its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bucket {
     Day,
-    Week, // Monday-anchored calendar weeks
+    /// Monday-anchored calendar weeks.
+    Week,
     Month,
+    /// One row per project, as ccusage's `session` report has it.
     Session,
-    Block, // 5-hour billing windows aligned to unix epoch
+    /// 5-hour billing windows.
+    Block,
 }
 
-/// Monday-anchored week index for a day-since-epoch. 1970-01-01 was a
-/// Thursday (day 0); `+3` shifts the week boundary so that each bucket
-/// runs Monday→Sunday. The matching label start-day is `index*7 - 3`.
+/// Length of a billing block in seconds.
+pub const BLOCK_SECS: i64 = 5 * 3600;
+
+/// Monday-anchored week index of a day since the epoch. 1970-01-01 was a
+/// Thursday, hence the 3.
 pub const fn week_index(day: i32) -> i64 {
-    ((day as i64) + 3).div_euclid(7)
+    (day as i64 + 3).div_euclid(7)
 }
 
-/// Inverse of [`week_index`]: the day-since-epoch of that week's Monday.
+/// Inverse of [`week_index`]: the day of that week's Monday.
 pub const fn week_start_day(index: i64) -> i32 {
     (index * 7 - 3) as i32
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod week_tests {
-    use super::*;
-    use crate::source::day_to_date;
-
-    // day-since-epoch for a few known dates (UTC):
-    //   1970-01-01 = day 0 (Thursday)
-    //   2026-06-01 = Monday; 2026-06-07 = Sunday (same week)
-    fn day_of(y: i32, m: u32, d: u32) -> i32 {
-        use chrono::NaiveDate;
-        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        NaiveDate::from_ymd_opt(y, m, d)
-            .unwrap()
-            .signed_duration_since(epoch)
-            .num_days() as i32
-    }
-
-    #[test]
-    fn week_groups_monday_through_sunday() {
-        let mon = day_of(2026, 6, 1);
-        let sun = day_of(2026, 6, 7);
-        let next_mon = day_of(2026, 6, 8);
-        assert_eq!(week_index(mon), week_index(sun), "Mon..Sun share a week");
-        assert_ne!(
-            week_index(sun),
-            week_index(next_mon),
-            "next Mon is a new week"
-        );
-    }
-
-    #[test]
-    fn week_start_day_is_the_monday() {
-        for &(y, m, d) in &[(2026, 6, 1), (2026, 6, 4), (2026, 6, 7)] {
-            let idx = week_index(day_of(y, m, d));
-            let start = day_to_date(week_start_day(idx));
-            use chrono::Datelike;
-            assert_eq!(
-                start.weekday(),
-                chrono::Weekday::Mon,
-                "week start for {y}-{m}-{d} must be a Monday, got {start}"
-            );
-        }
-    }
-
-    #[test]
-    fn week_index_round_trips_through_start() {
-        let idx = week_index(day_of(2026, 6, 3));
-        assert_eq!(week_index(week_start_day(idx)), idx);
-    }
+/// What to split each bucket's row by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitBy {
+    #[default]
+    Nothing,
+    Model,
+    Agent,
 }
 
-/// Inclusive date / project / timezone filter applied during aggregation.
-#[derive(Clone, Debug, Default)]
-pub struct FilterOpts<'a> {
-    pub since_day: Option<i32>, // inclusive
-    pub until_day: Option<i32>, // inclusive
+/// The part of its bucket a row covers.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Split {
+    Whole,
+    /// Index into [`Rollup::models`].
+    Model(u16),
+    /// Index into [`Rollup::agents`].
+    Agent(u16),
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RowKey {
+    /// Day, week or month number, project index, or block start.
+    pub bucket: i64,
+    pub split: Split,
+}
+
+/// Which usage a report covers.
+#[derive(Clone, Copy, Debug)]
+pub struct Filter<'a> {
+    /// First and last local day, inclusive.
+    pub since: Option<i32>,
+    pub until: Option<i32>,
+    /// A project's full name; see [`resolve_project`].
     pub project: Option<&'a str>,
-    pub tz_offset_secs: i32, // used for block/session bucketing by local time
+    pub zone: &'a Zone,
 }
 
-// Opaque bucket key; rendering turns it into a label based on the
-// Bucket it came from.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BucketKey(pub i64);
+/// A set of small ids.
+#[derive(Clone, Default, Debug)]
+pub struct IdSet(Vec<u64>);
 
-impl BucketKey {
-    pub const fn as_i64(self) -> i64 {
-        self.0
-    }
-}
-
-// Composite key used when --breakdown is on. Model is u16::MAX for
-// "no breakdown" rows.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BreakdownKey(pub BucketKey, pub u16);
-
-// 8-byte bitset over u16 ids — fits 64 distinct values. Models in a
-// real Claude Code history land around ~15, projects around ~50; 64 is
-// comfortable headroom. IDs >= 64 are dropped from the displayed set
-// (totals stay correct since they're tracked elsewhere).
-#[derive(Clone, Copy, Default, Debug)]
-pub struct U64Bitset(u64);
-
-impl U64Bitset {
-    pub const fn insert(&mut self, id: u16) {
-        if id < 64 {
-            self.0 |= 1u64 << id;
+impl IdSet {
+    pub fn insert(&mut self, id: u16) {
+        let word = usize::from(id) / 64;
+        if self.0.len() <= word {
+            self.0.resize(word + 1, 0);
+        }
+        if let Some(w) = self.0.get_mut(word) {
+            *w |= 1 << (id % 64);
         }
     }
-    pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
-        let v = self.0;
-        (0u16..64).filter(move |i| (v >> i) & 1 != 0)
-    }
-}
 
-#[derive(Clone, Copy, Default, Debug)]
-pub struct BucketUsage {
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_create: u64,
-    pub cost: f64,
-    // Per-column dollar costs, carried alongside the total so renderers
-    // can show the column split ("Total Prices" row) summed over exactly
-    // the same rows that produced `cost` — honoring tz/filter/--tail
-    // trimming instead of re-deriving from the unfiltered preagg table.
-    pub cost_input: f64,
-    pub cost_output: f64,
-    pub cost_cache_create: f64,
-    pub cost_cache_read: f64,
-    pub models: U64Bitset,
-    pub projects: U64Bitset,
-    pub line_count: u32,
-    pub last_ts: i64,
-}
-
-/// Length of a billing block in seconds. Public so the report layer
-/// (table/json/statusline) can compute "is this block currently active?"
-/// against the same constant the aggregator buckets by.
-pub const BLOCK_SECS: i64 = 5 * 3600;
-
-/// Per-session token + cost totals.
-///
-/// Single source of truth — produced by the same dedup/skip-model/pricing
-/// pipeline that powers the CLI reports, so anything that displays
-/// "session X cost $Y" agrees with `ccaudit daily` to the cent.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct SessionTotals {
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_create: u64,
-    pub cost: f64,
-    pub cost_input: f64,
-    pub cost_output: f64,
-    pub cost_cache_read: f64,
-    pub cost_cache_create: f64,
-    /// Unix ts of the last billable line. Canonical "last activity".
-    pub last_ts: i64,
-}
-
-/// Build per-session totals from the cache.
-///
-/// Walks lines once with the canonical cross-session msg-id dedup,
-/// skip-model filter, and per-model pricing. Returned map is keyed by
-/// `SessionEntry::path_hash` so callers can match by source-file path
-/// without paying for a string lookup.
-pub fn per_session_totals<S: Source + ?Sized>(
-    cache: &LoadedCache,
-    source: &S,
-) -> FxHashMap<u64, SessionTotals> {
-    let sessions_s = cache.sessions();
-    let lines_s = cache.lines();
-    let ts_s = cache.ts_unix();
-
-    let mut out: FxHashMap<u64, SessionTotals> =
-        FxHashMap::with_capacity_and_hasher(sessions_s.len(), FxBuildHasher);
-
-    // The rates the cache was built with, one per model id.
-    let rates = cache.model_rates(source);
-
-    for sess in sessions_s {
-        let lo = sess.line_start as usize;
-        let hi = lo + sess.line_count as usize;
-        let line_range = lo..hi;
-        let fallback_model_id = sess.session_model_id;
-        let mut totals = SessionTotals::default();
-
-        for (off, line) in lines_s.get(line_range).unwrap_or(&[]).iter().enumerate() {
-            // A checkpointed message_id appearing in several sessions
-            // counts once, toward the earliest (resolved at build).
-            if line.flags & LINE_DUPLICATE != 0 {
-                continue;
-            }
-            let mid = if line.model_id == u16::MAX {
-                fallback_model_id
-            } else {
-                line.model_id
-            };
-            if rates.skip(mid) {
-                continue;
-            }
-            let [ci, co, ccw, ccr] = rates.columns(mid, line.tokens());
-
-            totals.input += u64::from(line.input);
-            totals.output += u64::from(line.output);
-            totals.cache_read += u64::from(line.cache_read);
-            totals.cache_create += u64::from(line.cache_create);
-            totals.cost_input += ci;
-            totals.cost_output += co;
-            totals.cost_cache_read += ccr;
-            totals.cost_cache_create += ccw;
-            totals.cost += ci + co + ccw + ccr;
-            if let Some(&ts) = ts_s.get(lo + off) {
-                if ts > totals.last_ts {
-                    totals.last_ts = ts;
-                }
-            }
-        }
-
-        let _ = out.insert(sess.path_hash, totals);
-    }
-
-    out
-}
-
-/// Bucket + sum the cache into `BreakdownKey → BucketUsage`. Day/month
-/// rollups read pre-aggregated rows directly; session/block/non-UTC
-/// fall back to a per-line walk with cross-session dedup.
-pub fn aggregate<S: Source + ?Sized>(
-    cache: &LoadedCache,
-    bucket: Bucket,
-    opts: &FilterOpts,
-    breakdown: bool,
-    source: &S,
-) -> FxHashMap<BreakdownKey, BucketUsage> {
-    // Fast path: Day/Month reads pre-aggregated rows directly.
-    // Cross-session dedup + pricing were done at build time. Session
-    // bucketing falls back to the live path because it needs sub-day
-    // `last_ts` precision — preaggs only store per-day granularity
-    // so the "most recent" sort can't distinguish two sessions on the
-    // same day. Block bucketing also needs per-line ts.
-    if opts.tz_offset_secs == 0 && matches!(bucket, Bucket::Day | Bucket::Week | Bucket::Month) {
-        return aggregate_from_preaggs(cache, bucket, opts, breakdown);
-    }
-
-    let project_filter_id = resolve_project_filter(cache, opts.project);
-
-    let sessions_s = cache.sessions();
-    let lines_s = cache.lines();
-    let ts_s = cache.ts_unix();
-
-    // Pre-size to a realistic ceiling rather than the line count — live
-    // aggregate folds 50k lines into ~30–500 bucket rows. Starting at 64
-    // covers the common case (daily/monthly) without rehashing; larger
-    // result sets (blocks over months) still grow but only once.
-    let mut out: FxHashMap<BreakdownKey, BucketUsage> =
-        FxHashMap::with_capacity_and_hasher(64, FxBuildHasher);
-
-    // The rates the cache was built with, one per model id.
-    let rates = cache.model_rates(source);
-
-    // Cross-session dedup was resolved at build — each message counts at
-    // its earliest copy regardless of any filter, so a message whose
-    // earliest copy falls outside --since/--until (or in a filtered-out
-    // project) is never recounted on a later in-window duplicate. That
-    // leaves every row's fate independent of the others, so whole
-    // sessions outside the project or before --since are skipped.
-    for sess in sessions_s {
-        if !project_filter_id.matches(sess.project_id) {
-            continue;
-        }
-        if let Some(since) = opts.since_day {
-            if latest_effective_day(sess.max_day, opts.tz_offset_secs) < since {
-                continue;
-            }
-        }
-        let line_range =
-            sess.line_start as usize..(sess.line_start as usize + sess.line_count as usize);
-        let fallback_model_id = sess.session_model_id;
-
-        for (local_i, line) in lines_s.get(line_range).unwrap_or(&[]).iter().enumerate() {
-            if line.flags & LINE_DUPLICATE != 0 {
-                continue;
-            }
-            let line_global_idx = sess.line_start as usize + local_i;
-            let ts_unix = ts_s.get(line_global_idx).copied().unwrap_or(0);
-            // Effective day respects --timezone so --since/--until and
-            // daily/monthly bucketing match local-clock expectations.
-            let effective_day = if opts.tz_offset_secs == 0 {
-                line.day
-            } else {
-                let local = ts_unix + i64::from(opts.tz_offset_secs);
-                local.div_euclid(86_400) as i32
-            };
-
-            if let Some(since) = opts.since_day {
-                if effective_day < since {
-                    continue;
-                }
-            }
-            if let Some(until) = opts.until_day {
-                if effective_day > until {
-                    continue;
-                }
-            }
-            let mid = if line.model_id != u16::MAX {
-                line.model_id
-            } else {
-                fallback_model_id
-            };
-            if rates.skip(mid) {
-                continue;
-            }
-            let [ci, co, ccw, ccr] = rates.columns(mid, line.tokens());
-
-            let key = match bucket {
-                Bucket::Day => BucketKey(i64::from(effective_day)),
-                Bucket::Week => BucketKey(week_index(effective_day)),
-                Bucket::Month => {
-                    let d = day_to_date(effective_day);
-                    use chrono::Datelike;
-                    BucketKey(i64::from(d.year()) * 12 + i64::from(d.month() - 1))
-                }
-                // Group by project (matches ccusage `session` semantics:
-                // its "Session" column is really the project slug, with
-                // every session under that project rolled into one row).
-                Bucket::Session => BucketKey(i64::from(sess.project_id)),
-                Bucket::Block => {
-                    // Align by local time (blocks fall on user-visible
-                    // clock), stored as UTC start for consistent label
-                    // re-localization later.
-                    let local = ts_unix + i64::from(opts.tz_offset_secs);
-                    BucketKey(
-                        local.div_euclid(BLOCK_SECS) * BLOCK_SECS - i64::from(opts.tz_offset_secs),
-                    )
-                }
-            };
-
-            let bkey = BreakdownKey(key, if breakdown { mid } else { u16::MAX });
-            let entry = out.entry(bkey).or_default();
-            entry.models.insert(mid);
-            entry.projects.insert(sess.project_id);
-            entry.input += u64::from(line.input);
-            entry.output += u64::from(line.output);
-            entry.cache_read += u64::from(line.cache_read);
-            entry.cache_create += u64::from(line.cache_create);
-            entry.cost_input += ci;
-            entry.cost_output += co;
-            entry.cost_cache_create += ccw;
-            entry.cost_cache_read += ccr;
-            entry.cost += ci + co + ccw + ccr;
-            entry.line_count += 1;
-            entry.last_ts = entry.last_ts.max(ts_unix);
-        }
-    }
-    out
-}
-
-/// Upper bound on the effective (`--timezone`-shifted) day of any row in
-/// a session whose rows all fall on or before UTC day `max_day`.
-fn latest_effective_day(max_day: i32, tz_offset_secs: i32) -> i32 {
-    let last_ts = i64::from(max_day) * 86_400 + 86_399;
-    (last_ts + i64::from(tz_offset_secs)).div_euclid(86_400) as i32
-}
-
-/// Outcome of resolving `--project NAME`.
-///
-/// `Option<u16>` can't express this: `u16::MAX` is a real stored
-/// `project_id` ("no project concept"), so reusing it as "matched
-/// nothing" made an unknown `--project` match exactly those sessions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectFilter {
-    /// No `--project` was given — every session matches.
-    All,
-    /// The name resolved to this interned project id.
-    Only(u16),
-    /// Matched no known project → nothing matches. Deliberately not
-    /// "everything": global totals under a project filter misreport.
-    /// (`main` also rejects unknown names up front.)
-    NoMatch,
-}
-
-impl ProjectFilter {
-    pub const fn matches(self, project_id: u16) -> bool {
-        match self {
-            Self::All => true,
-            Self::Only(id) => project_id == id,
-            Self::NoMatch => false,
-        }
-    }
-}
-
-/// Resolve a `--project` value for filtering.
-///
-/// Accepts the stored slash form (`code/beta`) and the ccusage-stem form
-/// the `session` report displays (`code-beta`), so a label copied from
-/// our own output round-trips.
-pub fn resolve_project_filter(cache: &LoadedCache, project: Option<&str>) -> ProjectFilter {
-    let Some(name) = project else {
-        return ProjectFilter::All;
-    };
-    cache
-        .projects
-        .iter()
-        .position(|p| p == name)
-        .or_else(|| {
-            cache
-                .projects
-                .iter()
-                .position(|p| crate::report::fmt::ccusage_stem(p) == name)
+    /// The ids, ascending.
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(word, &bits)| {
+            (0..64)
+                .filter(move |b| bits >> b & 1 == 1)
+                .map(move |b| word * 64 + b)
         })
-        .and_then(|i| u16::try_from(i).ok())
-        .map_or(ProjectFilter::NoMatch, ProjectFilter::Only)
+    }
 }
 
-// Fast path: Day/Month rollup in UTC. Sums over the pre-aggregated table
-// directly. No dedup hashset, no per-line touches, no TZ shifts.
-fn aggregate_from_preaggs(
-    cache: &LoadedCache,
+#[derive(Clone, Default, Debug)]
+pub struct Row {
+    pub usage: Usage,
+    pub models: IdSet,
+    pub projects: IdSet,
+}
+
+pub struct ModelName {
+    /// As the logs have it.
+    pub raw: String,
+    /// As reports show it.
+    pub short: String,
+}
+
+/// A report's rows, with the names their ids stand for.
+///
+/// Every id in it indexes its own tables, so rows from several providers
+/// can share one: each provider's ids are translated on the way in.
+#[derive(Default)]
+pub struct Rollup {
+    pub rows: FxHashMap<RowKey, Row>,
+    pub models: Vec<ModelName>,
+    pub projects: Vec<String>,
+    pub agents: Vec<&'static str>,
+    /// Raw names of models in `rows` that bill at $0 for want of a price.
+    pub unpriced: BTreeSet<String>,
+}
+
+/// Sum the usage of every cache that `filter` admits.
+pub fn aggregate(
+    caches: &[SourceCache],
     bucket: Bucket,
-    opts: &FilterOpts,
-    breakdown: bool,
-) -> FxHashMap<BreakdownKey, BucketUsage> {
-    let project_filter_id = resolve_project_filter(cache, opts.project);
-
-    // Pre-size: a typical daily/monthly rollup has ~30–60 entries; cap
-    // at a generous 128 to avoid over-allocating when queries return
-    // few rows. The map will still grow if --breakdown produces more.
-    let mut out: FxHashMap<BreakdownKey, BucketUsage> =
-        FxHashMap::with_capacity_and_hasher(cache.preaggs().len().clamp(32, 128), FxBuildHasher);
-
-    for p in cache.preaggs() {
-        if let Some(since) = opts.since_day {
-            if p.day < since {
-                continue;
-            }
-        }
-        if let Some(until) = opts.until_day {
-            if p.day > until {
-                continue;
-            }
-        }
-        if !project_filter_id.matches(p.project_id) {
-            continue;
-        }
-
-        let key = match bucket {
-            Bucket::Day => BucketKey(i64::from(p.day)),
-            Bucket::Week => BucketKey(week_index(p.day)),
-            Bucket::Month => {
-                let d = day_to_date(p.day);
-                use chrono::Datelike;
-                BucketKey(i64::from(d.year()) * 12 + i64::from(d.month() - 1))
-            }
-            Bucket::Session => BucketKey(i64::from(p.project_id)),
-            // The fast-path guard in `aggregate` only dispatches here for
-            // Day/Week/Month (see its `matches!` check). Session and Block
-            // bucketing need sub-day `ts_unix` precision the preaggs don't
-            // carry, so they live on the slow path.
-            #[allow(clippy::unreachable)]
-            Bucket::Block => unreachable!("blocks need per-line ts; not on fast path"),
-        };
-        let bkey = BreakdownKey(key, if breakdown { p.model_id } else { u16::MAX });
-        let entry = out.entry(bkey).or_default();
-        entry.models.insert(p.model_id);
-        entry.projects.insert(p.project_id);
-        entry.input += u64::from(p.input);
-        entry.output += u64::from(p.output);
-        entry.cache_read += u64::from(p.cache_read);
-        entry.cache_create += u64::from(p.cache_create);
-        entry.cost_input += p.cost_input;
-        entry.cost_output += p.cost_output;
-        entry.cost_cache_create += p.cost_cache_create;
-        entry.cost_cache_read += p.cost_cache_read;
-        entry.cost += p.total_cost();
-        entry.line_count += p.line_count;
-        // Track the latest day this bucket saw activity. Day-granularity
-        // is enough for the session report's "Last Activity" column;
-        // multiply by SECS_PER_DAY so downstream code (which expects
-        // unix seconds in last_ts) works without a special case.
-        let day_unix = i64::from(p.day) * 86_400;
-        if day_unix > entry.last_ts {
-            entry.last_ts = day_unix;
-        }
+    split: SplitBy,
+    filter: &Filter<'_>,
+) -> Rollup {
+    let mut out = Rollup::default();
+    for (source, cache) in caches {
+        out.add(*source, cache, bucket, split, filter);
     }
     out
+}
+
+impl Rollup {
+    fn add(
+        &mut self,
+        source: &dyn Source,
+        cache: &LoadedCache,
+        bucket: Bucket,
+        split: SplitBy,
+        filter: &Filter<'_>,
+    ) {
+        let only = match filter.project {
+            None => None,
+            Some(name) => match cache.projects.iter().position(|p| p == name) {
+                None => return,
+                found => found,
+            },
+        };
+        let model_ids: Vec<u16> = cache
+            .models
+            .iter()
+            .map(|m| self.model_id(source, m))
+            .collect();
+        let project_ids: Vec<u16> = cache.projects.iter().map(|p| self.project_id(p)).collect();
+        let agent = self.agents.len() as u16;
+        self.agents.push(source.display_name());
+
+        for r in cache.usage() {
+            if only.is_some_and(|p| p != usize::from(r.project_id)) {
+                continue;
+            }
+            let ts = r.start_ts();
+            let local = filter.zone.local_ts(ts);
+            let day = local.div_euclid(86_400) as i32;
+            if filter.since.is_some_and(|d| day < d) || filter.until.is_some_and(|d| day > d) {
+                continue;
+            }
+            let model = translate(&model_ids, r.model_id);
+            let project = translate(&project_ids, r.project_id);
+            let key = RowKey {
+                bucket: match bucket {
+                    Bucket::Day => i64::from(day),
+                    Bucket::Week => week_index(day),
+                    Bucket::Month => month_index(day),
+                    Bucket::Session => i64::from(project),
+                    // Aligned to the local clock, kept as the UTC start.
+                    Bucket::Block => ts - local.rem_euclid(BLOCK_SECS),
+                },
+                split: match split {
+                    SplitBy::Nothing => Split::Whole,
+                    SplitBy::Model => Split::Model(model),
+                    SplitBy::Agent => Split::Agent(agent),
+                },
+            };
+            let row = self.rows.entry(key).or_default();
+            row.usage += cache.price(r);
+            row.projects.insert(project);
+            if let Some(name) = self.models.get(usize::from(model)) {
+                row.models.insert(model);
+                if cache.is_unpriced(r) && !self.unpriced.contains(&name.raw) {
+                    let _ = self.unpriced.insert(name.raw.clone());
+                }
+            }
+        }
+    }
+
+    fn model_id(&mut self, source: &dyn Source, raw: &str) -> u16 {
+        position_or_push(
+            &mut self.models,
+            |m| m.raw == raw,
+            || ModelName {
+                raw: raw.to_owned(),
+                short: source.normalize_model(raw).into_owned(),
+            },
+        )
+    }
+
+    fn project_id(&mut self, name: &str) -> u16 {
+        position_or_push(&mut self.projects, |p| p == name, || name.to_owned())
+    }
+
+    /// The name of the model a row was split out for.
+    pub fn split_model(&self, split: Split) -> Option<&ModelName> {
+        match split {
+            Split::Model(id) => self.models.get(usize::from(id)),
+            _ => None,
+        }
+    }
+
+    /// The provider a row was split out for.
+    pub fn split_agent(&self, split: Split) -> Option<&'static str> {
+        match split {
+            Split::Agent(id) => self.agents.get(usize::from(id)).copied(),
+            _ => None,
+        }
+    }
+}
+
+/// `id` in the rollup's tables; an id with no name keeps standing for
+/// none.
+fn translate(ids: &[u16], id: u16) -> u16 {
+    ids.get(usize::from(id)).copied().unwrap_or(u16::MAX)
+}
+
+fn position_or_push<T>(
+    table: &mut Vec<T>,
+    same: impl Fn(&T) -> bool,
+    new: impl FnOnce() -> T,
+) -> u16 {
+    let at = table.iter().position(same).unwrap_or_else(|| {
+        table.push(new());
+        table.len() - 1
+    });
+    u16::try_from(at).unwrap_or(u16::MAX)
+}
+
+/// Months since year 0.
+fn month_index(day: i32) -> i64 {
+    use chrono::Datelike as _;
+    let d = day_to_date(day);
+    i64::from(d.year()) * 12 + i64::from(d.month0())
+}
+
+impl LoadedCache {
+    /// `row` with its cost.
+    pub fn price(&self, row: &UsageRow) -> Usage {
+        let tokens = row.tokens();
+        let cost = match self.rate(row) {
+            Rate::Priced(p) => p.cost(tokens),
+            Rate::Unpriced | Rate::Skipped => Default::default(),
+        };
+        Usage {
+            tokens,
+            cost,
+            calls: u64::from(row.calls),
+            last_ts: row.last_ts,
+        }
+    }
+
+    /// A call that names no model has no price either.
+    fn rate(&self, row: &UsageRow) -> Rate {
+        self.rates()
+            .get(usize::from(row.model_id))
+            .map_or(Rate::Unpriced, |&r| r.into())
+    }
+
+    fn is_unpriced(&self, row: &UsageRow) -> bool {
+        matches!(self.rate(row), Rate::Unpriced)
+    }
+
+    /// Usage of the session at `index` by model, largest cost first.
+    pub fn session_usage(&self, index: usize, source: &dyn Source) -> Vec<ModelUsage> {
+        let mut out: Vec<ModelUsage> = Vec::new();
+        for r in self.usage_of(index) {
+            let raw = self
+                .models
+                .get(usize::from(r.model_id))
+                .map_or("", String::as_str);
+            let model = source.normalize_model(raw);
+            let at = out
+                .iter()
+                .position(|m| m.model == model)
+                .unwrap_or_else(|| {
+                    out.push(ModelUsage {
+                        model: model.into_owned(),
+                        usage: Usage::default(),
+                    });
+                    out.len() - 1
+                });
+            if let Some(m) = out.get_mut(at) {
+                m.usage += self.price(r);
+            }
+        }
+        out.sort_by(|a, b| b.usage.cost.total().total_cmp(&a.usage.cost.total()));
+        out
+    }
+}
+
+/// Why `--project` named no single project.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectError {
+    Unknown,
+    /// A short label that several projects share.
+    Ambiguous(Vec<String>),
+}
+
+/// The full name of the project `wanted` refers to: a full name itself,
+/// or the short label the `session` report prints.
+pub fn resolve_project(caches: &[SourceCache], wanted: &str) -> Result<String, ProjectError> {
+    let names: BTreeSet<&str> = caches
+        .iter()
+        .flat_map(|(_, c)| c.projects.iter().map(String::as_str))
+        .collect();
+    if names.contains(wanted) {
+        return Ok(wanted.to_owned());
+    }
+    let mut matches: Vec<String> = names
+        .into_iter()
+        .filter(|n| crate::report::fmt::ccusage_stem(n) == wanted)
+        .map(str::to_owned)
+        .collect();
+    match matches.len() {
+        0 => Err(ProjectError::Unknown),
+        1 => Ok(matches.remove(0)),
+        _ => Err(ProjectError::Ambiguous(matches)),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use chrono::{Datelike as _, NaiveDate, Weekday};
+
+    fn day_of(y: i32, m: u32, d: u32) -> i32 {
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        (NaiveDate::from_ymd_opt(y, m, d).unwrap() - epoch).num_days() as i32
+    }
+
+    #[test]
+    fn weeks_run_monday_to_sunday() {
+        let (mon, sun, next) = (day_of(2026, 6, 1), day_of(2026, 6, 7), day_of(2026, 6, 8));
+        assert_eq!(week_index(mon), week_index(sun));
+        assert_ne!(week_index(sun), week_index(next));
+        for day in mon..next {
+            let start = week_start_day(week_index(day));
+            assert_eq!(start, mon);
+            assert_eq!(day_to_date(start).weekday(), Weekday::Mon);
+        }
+    }
+
+    #[test]
+    fn id_sets_hold_ids_past_the_first_word() {
+        let mut s = IdSet::default();
+        for id in [200, 3, 64, 3, 63] {
+            s.insert(id);
+        }
+        assert_eq!(s.iter().collect::<Vec<_>>(), [3, 63, 64, 200]);
+    }
 }

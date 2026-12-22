@@ -9,6 +9,8 @@
 // Cache-write is treated as a full-energy token (actual compute on the
 // serving side); only cache-read gets the 1% discount.
 
+use crate::usage::Tokens;
+
 pub const WH_PER_TOKEN: f64 = 0.001;
 pub const CACHE_READ_RATIO: f64 = 0.01;
 pub const GRID_KG_PER_KWH: f64 = 0.390;
@@ -22,9 +24,9 @@ pub struct Carbon {
     pub tree_days: f64,
 }
 
-pub fn compute(tot_in: u64, tot_out: u64, tot_cache_w: u64, tot_cache_r: u64) -> Carbon {
-    let full = (tot_in + tot_out + tot_cache_w) as f64;
-    let cache_r = tot_cache_r as f64;
+pub fn compute(t: Tokens) -> Carbon {
+    let full = (t.input + t.output + t.cache_write) as f64;
+    let cache_r = t.cache_read as f64;
     let watt_hours = cache_r.mul_add(WH_PER_TOKEN * CACHE_READ_RATIO, full * WH_PER_TOKEN);
     let energy_kwh = watt_hours / 1000.0;
     let co2_kg = energy_kwh * GRID_KG_PER_KWH;

@@ -1593,6 +1593,10 @@ fn logs_dir_tolerates_a_missing_root() {
     let roots = format!("{},{}", h.root_path("archive-a"), h.root_path("gone"));
     let out = h.run(&["daily", "--json", "--logs-dir", &roots]);
     require_success(&out, "--logs-dir with a missing root");
+    assert!(
+        read_stderr(&out).contains("skipping"),
+        "says what is missing"
+    );
     let v: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     assert_eq!(v["totals"]["input"].as_u64(), Some(7));
 }
@@ -1833,6 +1837,10 @@ fn append_raw(path: &std::path::Path, bytes: &str) {
     use std::io::Write as _;
     let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
     f.write_all(bytes.as_bytes()).unwrap();
+    // A log that just changed counts as live, and a small append to one
+    // isn't written to the `.db`; these tests compare the file.
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_mins(5))
+        .unwrap();
 }
 
 fn append_lines(path: &std::path::Path, lines: &[&str]) {
@@ -1859,7 +1867,7 @@ fn reports(h: &Harness) -> Vec<String> {
 
 /// Reports and the `.db` itself from the cache as it stands, then from a
 /// cold parse of the same files. The `.db` holds what no report prints
-/// (display names, resume points), so it is compared byte for byte. The
+/// (resume points), so it is compared byte for byte. The
 /// cache directory is restored afterwards so the next append resumes from
 /// the incremental state, not the cold one.
 fn assert_matches_cold_parse(h: &Harness, ctx: &str) {

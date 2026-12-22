@@ -30,43 +30,26 @@ fn main() {
         }
     };
 
-    // Publish log-root and price overrides before anything scans or
-    // prices. `--logs-dir` scopes to the selected --source and replaces
-    // whatever the config set for it; the config can cover several
-    // providers at once.
-    let mut roots = opts.config_log_roots.clone();
-    if !opts.logs_dirs.is_empty() {
-        let id = source::pick(opts.source).id().to_string();
-        roots.retain(|(k, _)| *k != id);
-        roots.push((
-            id,
-            opts.logs_dirs
-                .iter()
-                .map(std::path::PathBuf::from)
-                .collect(),
-        ));
-    }
-    if !roots.is_empty() {
-        source::set_log_roots(roots);
+    // Publish the overrides before anything scans or prices.
+    if !opts.log_roots.is_empty() {
+        let in_use = opts.sources();
+        for (kind, roots) in &opts.log_roots {
+            for root in roots.iter().filter(|r| !r.is_dir()) {
+                if in_use.contains(kind) && !opts.quiet {
+                    eprintln!(
+                        "note: log directory not found, skipping: {}",
+                        root.display()
+                    );
+                }
+            }
+        }
+        source::set_log_roots(opts.log_roots.clone());
     }
     if !opts.config_prices.is_empty() {
         source::set_price_overrides(opts.config_prices.clone());
     }
-
-    // Unknown models fetch LiteLLM and rebuild the usage cache. Skip
-    // on statusline (must stay fast), --offline, --no-cost, and commands
-    // that never price.
-    source::prices::set_auto_refresh(
-        !opts.offline
-            && !opts.no_cost
-            && !matches!(
-                opts.cmd,
-                cli::Cmd::Statusline
-                    | cli::Cmd::Help
-                    | cli::Cmd::Version
-                    | cli::Cmd::Completion
-                    | cli::Cmd::RefreshPrices
-            ),
+    source::prices::set_auto_fetch(
+        !opts.offline && !opts.no_cost && opts.cmd != cli::Cmd::Statusline,
         opts.quiet,
     );
 
@@ -120,15 +103,10 @@ fn main() {
                     .map(|r| format!("wrote {} models → {}", r.model_count, r.out_path.display())),
                 None => source::prices::refresh().map(|r| {
                     format!(
-                        "refreshed {} models → {} ({} bytes){}",
+                        "refreshed {} models → {} ({} bytes)",
                         r.model_count,
                         r.cache_path.display(),
                         r.bytes_written,
-                        if r.invalidated_usage_db {
-                            "  (usage cache invalidated)"
-                        } else {
-                            ""
-                        }
                     )
                 }),
             };
@@ -145,9 +123,9 @@ fn main() {
             {
                 let source = source::pick(opts.source);
                 let projects = parse::load_all_projects(source);
-                match run_tui(projects, source, &opts.config_keys) {
-                    Ok(Some(ui::PostAction::Resume { id, cwd })) => {
-                        resume_session(&id, cwd.as_deref());
+                match run_tui(projects, source, &opts) {
+                    Ok(Some(ui::PostAction::Resume { argv, cwd })) => {
+                        resume_session(&argv, cwd.as_deref());
                     }
                     Ok(Some(ui::PostAction::OpenWeb)) => {
                         #[cfg(feature = "web")]
@@ -196,32 +174,24 @@ fn main() {
         | cli::Cmd::Statusline => {
             let tprof = std::env::var_os("CCAUDIT_PROF").is_some();
             let t0 = std::time::Instant::now();
-            let source = source::pick(opts.source);
-            // blocks --live re-renders on an interval until interrupted;
-            // everything else renders once.
-            if opts.cmd == cli::Cmd::Blocks && opts.blocks_live {
-                run_blocks_live(source, &opts);
-            }
-            let cache = cache::load(source);
+            let caches = load_caches(&opts);
             let t_load = t0.elapsed();
-            // Reject a --project that matches nothing (typo, or a stem
-            // form from another provider) up front: rendering the
-            // unfiltered — or silently empty — totals under the user's
-            // filter would misrepresent the data.
-            if let Some(name) = opts.project.as_deref() {
-                if cache::resolve_project_filter(&cache, Some(name))
-                    == cache::ProjectFilter::NoMatch
-                {
-                    eprintln!("error: unknown project {name:?}");
-                    eprintln!("Run `ccaudit session` to list project names.");
-                    process::exit(2);
+            let mut opts = opts;
+            if let Some(name) = &opts.project {
+                match cache::resolve_project(&caches, name) {
+                    Ok(full) => opts.project = Some(full),
+                    Err(e) => {
+                        eprintln!("error: {}", project_error(name, &e));
+                        process::exit(2);
+                    }
                 }
             }
-            let render_result = if opts.all_sources {
-                report::render_all(&opts)
-            } else {
-                report::render(&cache, &opts, source)
-            };
+            // blocks --live re-renders on an interval until interrupted;
+            // everything else renders once.
+            if opts.blocks_live {
+                run_blocks_live(caches, &opts);
+            }
+            let render_result = report::render(&caches, &opts);
             let t_render = t0.elapsed().saturating_sub(t_load);
             if tprof {
                 eprintln!("load={t_load:?}  render={t_render:?}");
@@ -244,11 +214,32 @@ fn main() {
     }
 }
 
+/// The cache of every provider the command reads.
+fn load_caches(opts: &cli::Options) -> Vec<report::SourceCache> {
+    let sources: Vec<_> = opts.sources().into_iter().map(source::pick).collect();
+    let caches = cache::load_all(&sources);
+    sources.into_iter().zip(caches).collect()
+}
+
+/// A `--project` that names nothing, or no one thing, is an error:
+/// totals for everything, or for a guess, would pass for the project's.
+fn project_error(name: &str, e: &cache::ProjectError) -> String {
+    match e {
+        cache::ProjectError::Unknown => {
+            format!("unknown project {name:?}\nRun `ccaudit session` to list project names.")
+        }
+        cache::ProjectError::Ambiguous(names) => format!(
+            "{name:?} could be any of these projects; use the full name:\n  {}",
+            names.join("\n  ")
+        ),
+    }
+}
+
 #[cfg(feature = "tui")]
 fn run_tui(
     projects: Vec<parse::Project>,
     source: &'static dyn source::Source,
-    key_overrides: &std::collections::BTreeMap<String, String>,
+    opts: &cli::Options,
 ) -> std::io::Result<Option<ui::PostAction>> {
     crossterm::terminal::enable_raw_mode()?;
     let mut stdout = std::io::stdout();
@@ -279,7 +270,7 @@ fn run_tui(
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = ratatui::Terminal::new(backend)?;
 
-    let mut app = ui::App::new(projects, source, key_overrides);
+    let mut app = ui::App::new(projects, source, &opts.config_keys, opts.zone.clone());
     let run_result = app.run(&mut terminal);
 
     crossterm::terminal::disable_raw_mode()?;
@@ -297,14 +288,17 @@ fn run_tui(
 #[cfg(feature = "tui")]
 // Writes an exec-failed error to stderr before exiting non-zero.
 #[allow(clippy::print_stderr)]
-fn resume_session(id: &str, cwd: Option<&str>) {
+fn resume_session(argv: &[String], cwd: Option<&str>) {
     use std::process::Command;
-    let mut cmd = Command::new("claude");
-    let _ = cmd.args(["-r", id]);
-    // `claude -r` resolves the conversation under the project derived from
-    // the working directory, so resuming any other project's session needs
-    // a chdir first. A recorded cwd that no longer exists is skipped —
-    // chdir would fail and blame `claude` rather than the stale path.
+    let Some((program, args)) = argv.split_first() else {
+        return;
+    };
+    let mut cmd = Command::new(program);
+    let _ = cmd.args(args);
+    // Agents look a conversation up under the working directory's project,
+    // so resuming another project's session needs a chdir first. A
+    // recorded cwd that no longer exists is skipped: chdir would fail and
+    // blame the agent rather than the stale path.
     if let Some(dir) = cwd {
         if std::path::Path::new(dir).is_dir() {
             let _ = cmd.current_dir(dir);
@@ -312,13 +306,13 @@ fn resume_session(id: &str, cwd: Option<&str>) {
             eprintln!("note: {dir} no longer exists; resuming from the current directory");
         }
     }
-    // exec on Unix so the user's shell talks to Claude directly; spawn+wait
-    // elsewhere. If `claude` isn't on PATH the exec fails and we print.
+    // exec on Unix so the user's shell talks to the agent directly; spawn+wait
+    // elsewhere. If it isn't on PATH the exec fails and we print.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        eprintln!("failed to exec claude: {err}");
+        eprintln!("failed to exec {program}: {err}");
         process::exit(1);
     }
     #[cfg(not(unix))]
@@ -326,7 +320,7 @@ fn resume_session(id: &str, cwd: Option<&str>) {
         match cmd.status() {
             Ok(s) => process::exit(s.code().unwrap_or(0)),
             Err(e) => {
-                eprintln!("failed to run claude: {e}");
+                eprintln!("failed to run {program}: {e}");
                 process::exit(1);
             }
         }
@@ -355,25 +349,17 @@ fn run_web_cmd(opts: &cli::Options) {
     // offer the switch at all, and `--no-serve` exports have no server to
     // ask for the rest later.
     let mut manifest: Vec<web::SourceEntry> = Vec::new();
-    for kind in source::SourceKind::ALL {
-        let src = source::pick(kind);
-        // One load: `cache` is the same aggregation substrate the CLI
-        // usage reports use (daily/monthly/blocks), and
-        // `load_all_projects` already builds it internally — returning it
-        // avoids a second full scan+validate pass. Web emits its daily
-        // rollup from this shared cache rather than re-deriving it from
-        // session totals, so the heatmap bucketing matches the usage
-        // table — no cross-midnight drift.
-        let (projects, cache) = parse::load_all_projects_with_cache(src);
+    for (src, mut cache) in load_caches(opts) {
+        let projects = parse::load_projects(src, &mut cache);
         // A provider with nothing to show is left out of the dropdown
         // rather than offered as a dead end — except the one the user
         // asked for, which must stay selectable so an empty result reads
         // as "no sessions" instead of a silent switch to another
         // provider's data.
-        if projects.is_empty() && kind != opts.source {
+        if projects.is_empty() && src.id() != source::pick(opts.source).id() {
             continue;
         }
-        if let Err(e) = web::generate(&projects, &cache, &out_dir.join(src.id())) {
+        if let Err(e) = web::generate(&projects, &cache, src, &out_dir.join(src.id())) {
             eprintln!("error: {e}");
             process::exit(1);
         }
@@ -437,24 +423,22 @@ fn resolve_color(opts: &cli::Options) -> bool {
 /// handler turns into an immediate exit — clig.dev "let the user
 /// escape"). Diverges; callers gate it behind the `--live` check so the
 /// normal one-shot path stays reachable.
-fn run_blocks_live(source: &'static dyn source::Source, opts: &cli::Options) -> ! {
+fn run_blocks_live(mut caches: Vec<report::SourceCache>, opts: &cli::Options) -> ! {
     use std::io::{IsTerminal as _, Write as _};
     let mut o = opts.clone();
     o.blocks_active = true; // live view always scopes to the active block
-    o.blocks_live = false;
     // Only emit the clear-screen escape on a TTY (consistent with the
     // color decision) — piping `blocks --live` into a file or pager
     // shouldn't get raw cursor controls.
     let interactive = std::io::stdout().is_terminal();
     loop {
-        let cache = cache::load(source);
         if interactive {
             // Cursor home + clear screen so the table refreshes in place
             // instead of scrolling.
             let stdout = std::io::stdout();
             let _ = stdout.lock().write_all(b"\x1b[H\x1b[2J");
         }
-        if report::render(&cache, &o, source).is_err() {
+        if report::render(&caches, &o).is_err() {
             // Broken pipe or dead terminal — stop refreshing.
             process::exit(0);
         }
@@ -470,6 +454,7 @@ fn run_blocks_live(source: &'static dyn source::Source, opts: &cli::Options) -> 
             process::exit(0);
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
+        caches = load_caches(opts);
     }
 }
 
