@@ -39,9 +39,9 @@
     },
     "keys": {
       "type": "object",
-      "description": "Key rebinds for the TUI and the generated web bundle, keyed by action id. Values are key specs: a single character (\"n\", \"?\"), a named key (\"tab\", \"enter\", \"esc\", \"up\", \"down\", \"left\", \"right\", \"pgup\", \"pgdn\", \"home\", \"end\", \"space\", \"backspace\"), or a control chord (\"ctrl-k\"). Arrows, Enter, Esc and Ctrl+C keep their conventional meaning regardless.",
+      "description": "Key rebinds for the TUI and the generated web bundle, keyed by action id. Values are key specs: a single character (\"n\", \"?\"), a named key (\"tab\", \"enter\", \"esc\", \"up\", \"down\", \"left\", \"right\", \"pgup\", \"pgdn\", \"home\", \"end\", \"space\", \"backspace\"), or a control chord (\"ctrl-k\"). Arrows, Enter, Esc, PgUp, PgDn and Ctrl+C are fixed: no other action can be bound to them. Neither can Ctrl+I and Ctrl+M, which terminals send as Tab and Enter. An entry that can't take effect is reported and keeps its default.",
       "additionalProperties": false,
-      "propertyNames": { "enum": ["down", "up", "top", "bottom", "open", "back", "quit", "search", "resume", "dashboard", "detail", "web", "help", "palette"] },
+      "propertyNames": { "enum": ["down", "up", "top", "bottom", "open", "back", "quit", "search", "reset", "resume", "dashboard", "detail", "web", "help", "palette"] },
       "patternProperties": {
         "^.*$": {
           "type": "string",

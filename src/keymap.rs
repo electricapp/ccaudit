@@ -505,6 +505,15 @@ mod tests {
     }
 
     #[test]
+    fn the_config_schema_lists_every_action() {
+        let schema = include_str!("../ccaudit.schema.json");
+        let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
+        let ids: Vec<&str> = BINDINGS.iter().map(|b| b.id).collect();
+        let listed = schema.pointer("/properties/keys/propertyNames/enum");
+        assert_eq!(listed, Some(&serde_json::json!(ids)));
+    }
+
+    #[test]
     fn defaults_are_unique_and_resolve() {
         let (km, warnings) = Keymap::new(&BTreeMap::new());
         assert!(warnings.is_empty(), "{warnings:?}");
