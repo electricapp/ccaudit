@@ -318,8 +318,8 @@ cargo install ccaudit --features full          # tui + web + locale (default omi
 | --------------- | -------------------------------- |
 | `d`             | toggle scoped dashboard          |
 | `m` / `t`       | pie: by model / by tool          |
-| `h` / `p` / `y` | histogram: hour / project / day  |
-| `l`             | histogram log/linear scale       |
+| `H` / `p` / `y` | histogram: hour / project / day  |
+| `L`             | histogram log/linear scale       |
 | `r`             | reset all filters / sort / scope |
 | `j`/`k`         | row navigation                   |
 
