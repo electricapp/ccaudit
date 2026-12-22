@@ -3,6 +3,7 @@
 //! use it; `ui.rs` adapts crossterm events into [`Key`].
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Name {
@@ -21,6 +22,26 @@ pub enum Name {
     Backspace,
 }
 
+/// A key not spelled as its own character: config spelling, DOM
+/// `event.key`, key.
+type Named = (&'static str, &'static str, Name);
+
+const NAMED: &[Named] = &[
+    ("tab", "Tab", Name::Tab),
+    ("enter", "Enter", Name::Enter),
+    ("esc", "Escape", Name::Esc),
+    ("space", " ", Name::Char(' ')),
+    ("up", "ArrowUp", Name::Up),
+    ("down", "ArrowDown", Name::Down),
+    ("left", "ArrowLeft", Name::Left),
+    ("right", "ArrowRight", Name::Right),
+    ("pgup", "PageUp", Name::PageUp),
+    ("pgdn", "PageDown", Name::PageDown),
+    ("home", "Home", Name::Home),
+    ("end", "End", Name::End),
+    ("backspace", "Backspace", Name::Backspace),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Key {
     pub name: Name,
@@ -28,11 +49,60 @@ pub struct Key {
 }
 
 impl Key {
+    /// Exits from anywhere, text input included.
+    pub const EXIT: Self = Self {
+        name: Name::Char('c'),
+        ctrl: true,
+    };
+
     pub const fn plain(name: Name) -> Self {
         Self { name, ctrl: false }
     }
     pub const fn ch(c: char) -> Self {
         Self::plain(Name::Char(c))
+    }
+
+    /// Parses a key spec: `j`, `?`, `tab`, `ctrl-k`.
+    pub fn parse(spec: &str) -> Option<Self> {
+        let (ctrl, rest) = match spec.strip_prefix("ctrl-") {
+            Some(rest) => (true, rest),
+            None => (false, spec),
+        };
+        if let Some((.., name)) = NAMED.iter().find(|(spec, ..)| *spec == rest) {
+            return Some(Self { name: *name, ctrl });
+        }
+        let mut chars = rest.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return None;
+        };
+        // A terminal sends ctrl-i and ctrl-m as tab and enter, and every
+        // other chord as its lowercase letter.
+        let c = if ctrl { c.to_ascii_lowercase() } else { c };
+        (!ctrl || !matches!(c, 'i' | 'm')).then_some(Self {
+            name: Name::Char(c),
+            ctrl,
+        })
+    }
+
+    /// What `nk()` in `app.js` calls this key.
+    fn dom(self) -> String {
+        self.spell(|(_, dom, _)| dom)
+    }
+
+    fn spell(self, column: fn(&Named) -> &'static str) -> String {
+        let ctrl = if self.ctrl { "ctrl-" } else { "" };
+        match (NAMED.iter().find(|n| n.2 == self.name), self.name) {
+            (Some(named), _) => format!("{ctrl}{}", column(named)),
+            (None, Name::Char(c)) => format!("{ctrl}{c}"),
+            (None, _) => String::new(),
+        }
+    }
+}
+
+/// The config spelling, as [`Key::parse`] reads it.
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.spell(|(spec, ..)| spec))
     }
 }
 
@@ -42,10 +112,13 @@ pub enum Action {
     Up,
     Top,
     Bottom,
+    PageDown,
+    PageUp,
     Open,
     Back,
     Quit,
     Search,
+    Reset,
     Resume,
     Dashboard,
     Detail,
@@ -54,11 +127,28 @@ pub enum Action {
     Palette,
 }
 
+/// Keys that mean the same thing whatever `[keys]` says.
+const fn fixed(key: Key) -> Option<Action> {
+    if key.ctrl {
+        return None;
+    }
+    match key.name {
+        Name::Down => Some(Action::Down),
+        Name::Up => Some(Action::Up),
+        Name::PageDown => Some(Action::PageDown),
+        Name::PageUp => Some(Action::PageUp),
+        Name::Right | Name::Enter => Some(Action::Open),
+        Name::Left => Some(Action::Back),
+        Name::Esc => Some(Action::Quit),
+        _ => None,
+    }
+}
+
 pub struct Binding {
     pub action: Action,
     /// Name under `[keys]` in the config file.
     pub id: &'static str,
-    pub default: &'static str,
+    pub default: Key,
     /// Palette label, and the `?` text where the action stands alone.
     pub what: &'static str,
     /// False where the bundle has no equivalent.
@@ -69,105 +159,112 @@ pub const BINDINGS: &[Binding] = &[
     Binding {
         action: Action::Down,
         id: "down",
-        default: "j",
+        default: Key::ch('j'),
         what: "move down",
         in_web: true,
     },
     Binding {
         action: Action::Up,
         id: "up",
-        default: "k",
+        default: Key::ch('k'),
         what: "move up",
         in_web: true,
     },
     Binding {
         action: Action::Top,
         id: "top",
-        default: "g",
+        default: Key::ch('g'),
         what: "first row / top",
         in_web: true,
     },
     Binding {
         action: Action::Bottom,
         id: "bottom",
-        default: "G",
+        default: Key::ch('G'),
         what: "last row / bottom",
         in_web: true,
     },
     Binding {
         action: Action::Open,
         id: "open",
-        default: "l",
+        default: Key::ch('l'),
         what: "open the selected row",
         in_web: true,
     },
     Binding {
         action: Action::Back,
         id: "back",
-        default: "h",
+        default: Key::ch('h'),
         what: "back",
         in_web: true,
     },
     Binding {
         action: Action::Quit,
         id: "quit",
-        default: "q",
+        default: Key::ch('q'),
         what: "quit",
         in_web: true,
     },
     Binding {
         action: Action::Search,
         id: "search",
-        default: "/",
+        default: Key::ch('/'),
         what: "filter the list",
+        in_web: true,
+    },
+    Binding {
+        action: Action::Reset,
+        id: "reset",
+        default: Key::ch('r'),
+        what: "reset filters and dashboard scope",
         in_web: true,
     },
     Binding {
         action: Action::Resume,
         id: "resume",
-        default: "c",
-        what: "resume the session in Claude Code",
+        default: Key::ch('c'),
+        what: "resume the session",
         in_web: true,
     },
     Binding {
         action: Action::Dashboard,
         id: "dashboard",
-        default: "d",
+        default: Key::ch('d'),
         what: "toggle the dashboard",
         in_web: true,
     },
     Binding {
         action: Action::Detail,
         id: "detail",
-        default: "tab",
+        default: Key::plain(Name::Tab),
         what: "expand session detail",
         in_web: false,
     },
     Binding {
         action: Action::Web,
         id: "web",
-        default: "o",
+        default: Key::ch('o'),
         what: "regenerate the web bundle and open it",
         in_web: false,
     },
     Binding {
         action: Action::Help,
         id: "help",
-        default: "?",
+        default: Key::ch('?'),
         what: "key reference",
         in_web: true,
     },
     Binding {
         action: Action::Palette,
         id: "palette",
-        default: ":",
+        default: Key::ch(':'),
         what: "command palette",
         in_web: true,
     },
 ];
 
-/// A cell in the `?` overlay: either a rebindable action's current key,
-/// or a fixed key that was never rebindable to begin with.
+/// A cell in the `?` overlay: a rebindable action's current key, or a
+/// fixed key.
 pub enum K {
     A(Action),
     Lit(&'static str),
@@ -177,7 +274,7 @@ pub struct HelpRow {
     pub group: &'static str,
     pub keys: &'static [K],
     pub what: &'static str,
-    /// False for TUI-only rows (`o`, session detail, process exit).
+    /// Whether the web `?` lists the same keys.
     pub in_web: bool,
 }
 
@@ -219,13 +316,7 @@ pub const HELP: &[HelpRow] = &[
     HelpRow {
         group: "",
         keys: &[K::Lit("PgDn"), K::Lit("PgUp")],
-        what: "page through a session or the dashboard",
-        in_web: true,
-    },
-    HelpRow {
-        group: "",
-        keys: &[K::Lit("tab")],
-        what: "step between tables, charts and controls",
+        what: "page",
         in_web: true,
     },
     HelpRow {
@@ -235,9 +326,15 @@ pub const HELP: &[HelpRow] = &[
         in_web: true,
     },
     HelpRow {
+        group: "",
+        keys: &[K::A(Action::Reset)],
+        what: "reset filters and dashboard scope",
+        in_web: true,
+    },
+    HelpRow {
         group: "Act",
         keys: &[K::A(Action::Resume)],
-        what: "resume the session in Claude Code",
+        what: "resume the session",
         in_web: true,
     },
     HelpRow {
@@ -249,7 +346,7 @@ pub const HELP: &[HelpRow] = &[
     HelpRow {
         group: "",
         keys: &[K::A(Action::Dashboard)],
-        what: "toggle the dashboard",
+        what: "toggle the dashboard for what's on screen",
         in_web: true,
     },
     HelpRow {
@@ -278,9 +375,9 @@ pub const HELP: &[HelpRow] = &[
     },
 ];
 
-/// Resolved bindings: defaults with `[keys]` overrides applied.
+/// The key bound to each of [`BINDINGS`], in the same order.
 pub struct Keymap {
-    keys: Vec<(String, Action)>,
+    keys: Vec<Key>,
 }
 
 impl Default for Keymap {
@@ -290,60 +387,54 @@ impl Default for Keymap {
 }
 
 impl Keymap {
-    /// Defaults with `[keys]` applied, plus a warning per ignored entry
-    /// so a typo is visible instead of silently doing nothing.
+    /// Defaults with `[keys]` applied, plus a warning per entry that
+    /// can't take effect.
     pub fn new(overrides: &BTreeMap<String, String>) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
-        let mut keys: Vec<(String, Action)> = Vec::new();
+        let mut keys: Vec<Key> = Vec::with_capacity(BINDINGS.len());
         for b in BINDINGS {
-            let spec = match overrides.get(b.id) {
-                Some(s) if parse_key(s).is_none() => {
+            let bindable =
+                |k: &Key| *k != Key::EXIT && fixed(*k).is_none_or(|meant| meant == b.action);
+            let key = overrides.get(b.id).map_or(b.default, |spec| {
+                Key::parse(spec).filter(bindable).unwrap_or_else(|| {
                     warnings.push(format!(
-                        "keys.{}: `{s}` is not a key name, using `{}`",
+                        "keys.{}: `{spec}` can't be bound, using `{}`",
                         b.id, b.default
                     ));
-                    b.default.to_string()
-                }
-                Some(s) => s.clone(),
-                None => b.default.to_string(),
-            };
-            keys.push((spec, b.action));
+                    b.default
+                })
+            });
+            if let Some((first, _)) = BINDINGS.iter().zip(&keys).find(|(_, k)| **k == key) {
+                warnings.push(format!(
+                    "keys.{} and keys.{} are both bound to `{key}`; the first wins",
+                    first.id, b.id
+                ));
+            }
+            keys.push(key);
         }
-        for (name, _) in overrides
-            .iter()
-            .filter(|(n, _)| !BINDINGS.iter().any(|b| b.id == **n))
-        {
-            warnings.push(format!("keys.{name}: no such action"));
-        }
-        for (i, (spec, _)) in keys.iter().enumerate() {
-            let Some(j) = keys.iter().take(i).position(|(s, _)| s == spec) else {
-                continue;
-            };
-            let (Some(first), Some(dup)) = (BINDINGS.get(j), BINDINGS.get(i)) else {
-                continue;
-            };
-            warnings.push(format!(
-                "keys.{} and keys.{} are both bound to `{spec}`; the first wins",
-                first.id, dup.id
-            ));
+        for name in overrides.keys() {
+            if !BINDINGS.iter().any(|b| b.id == name) {
+                warnings.push(format!("keys.{name}: no such action"));
+            }
         }
         (Self { keys }, warnings)
     }
 
+    fn bound(&self) -> impl Iterator<Item = (&'static Binding, Key)> {
+        BINDINGS.iter().zip(self.keys.iter().copied())
+    }
+
     /// First binding wins, so a duplicate never shadows an earlier action.
     pub fn action(&self, key: Key) -> Option<Action> {
-        self.keys
-            .iter()
-            .find(|(spec, _)| parse_key(spec) == Some(key))
-            .map(|(_, a)| *a)
+        fixed(key).or_else(|| self.bound().find(|(_, k)| *k == key).map(|(b, _)| b.action))
     }
 
     /// Display form of whatever is bound to `action`.
-    pub fn key_for(&self, action: Action) -> &str {
-        self.keys
-            .iter()
-            .find(|(_, a)| *a == action)
-            .map_or("", |(spec, _)| spec.as_str())
+    pub fn key_for(&self, action: Action) -> String {
+        self.bound()
+            .find(|(b, _)| b.action == action)
+            .map(|(_, k)| k.to_string())
+            .unwrap_or_default()
     }
 
     /// One `?` row as (group, keys, description, `in_web`).
@@ -354,7 +445,7 @@ impl Keymap {
                     .keys
                     .iter()
                     .map(|k| match k {
-                        K::A(a) => self.key_for(*a).to_string(),
+                        K::A(a) => self.key_for(*a),
                         K::Lit(s) => (*s).to_string(),
                     })
                     .collect::<Vec<_>>()
@@ -365,66 +456,28 @@ impl Keymap {
     }
 
     /// Every action the palette can run, as (key, label, action).
-    pub fn palette_entries(&self) -> Vec<(&str, &'static str, Action)> {
-        BINDINGS
-            .iter()
-            .filter(|b| b.action != Action::Palette)
-            .map(|b| (self.key_for(b.action), b.what, b.action))
-            .collect()
+    pub fn palette_entries(&self) -> impl Iterator<Item = (Key, &'static str, Action)> {
+        self.bound()
+            .filter(|(b, _)| b.action != Action::Palette)
+            .map(|(b, k)| (k, b.what, b.action))
     }
 
-    /// User key -> the default key `app.js` is written against. Retired
-    /// defaults map to "" so they stop firing.
+    /// User key -> the default key `app.js` is written against, both as
+    /// DOM names. A default its action moved off maps to "", so it stops
+    /// firing.
     pub fn web_rebind(&self) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        for b in BINDINGS.iter().filter(|b| b.in_web) {
-            let cur = self.key_for(b.action);
-            if cur != b.default {
-                let _ = out.insert(cur.to_string(), b.default.to_string());
-            }
-        }
-        // Or `j` would still move down after being rebound away.
-        for b in BINDINGS.iter().filter(|b| b.in_web) {
-            let still_used = BINDINGS.iter().any(|o| self.key_for(o.action) == b.default);
-            if !still_used && !out.contains_key(b.default) {
-                let _ = out.insert(b.default.to_string(), String::new());
-            }
-        }
-        out
+        let live = |b: &Binding, k: Key| b.in_web && self.action(k) == Some(b.action);
+        let retired = BINDINGS
+            .iter()
+            .filter(|b| b.in_web && !live(b, b.default))
+            .map(|b| (b.default.dom(), String::new()));
+        let moved = self
+            .bound()
+            .filter(|(b, k)| *k != b.default && live(b, *k))
+            .map(|(b, k)| (k.dom(), b.default.dom()));
+        // Moves last: they may land on a key another action retired.
+        retired.chain(moved).collect()
     }
-}
-
-/// Parses a key spec (`j`, `?`, `tab`, `ctrl-k`). None for anything
-/// unrecognized — callers treat that as a config error.
-pub fn parse_key(spec: &str) -> Option<Key> {
-    let (ctrl, rest) = match spec.strip_prefix("ctrl-") {
-        Some(r) => (true, r),
-        None => (false, spec),
-    };
-    let name = match rest {
-        "tab" => Name::Tab,
-        "enter" => Name::Enter,
-        "esc" => Name::Esc,
-        "space" => Name::Char(' '),
-        "up" => Name::Up,
-        "down" => Name::Down,
-        "left" => Name::Left,
-        "right" => Name::Right,
-        "pgup" => Name::PageUp,
-        "pgdn" => Name::PageDown,
-        "home" => Name::Home,
-        "end" => Name::End,
-        "backspace" => Name::Backspace,
-        _ => {
-            let mut it = rest.chars();
-            let c = it.next()?;
-            if it.next().is_some() {
-                return None;
-            }
-            Name::Char(c)
-        }
-    };
-    Some(Key { name, ctrl })
 }
 
 #[cfg(test)]
@@ -439,15 +492,15 @@ mod tests {
             .collect()
     }
 
+    fn web(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        Keymap::new(&over(pairs)).0.web_rebind()
+    }
+
     #[test]
-    fn every_binding_has_a_parseable_default() {
-        for b in BINDINGS {
-            assert!(
-                parse_key(b.default).is_some(),
-                "keys.{} default `{}`",
-                b.id,
-                b.default
-            );
+    fn every_named_key_and_default_reads_back_as_itself() {
+        let named = NAMED.iter().map(|n| Key::plain(n.2));
+        for key in BINDINGS.iter().map(|b| b.default).chain(named) {
+            assert_eq!(Key::parse(&key.to_string()), Some(key));
         }
     }
 
@@ -471,25 +524,34 @@ mod tests {
 
     #[test]
     fn ctrl_chords_do_not_swallow_the_bare_letter() {
-        let (km, _) = Keymap::new(&over(&[("palette", "ctrl-k")]));
-        assert_eq!(
-            km.action(Key {
-                name: Name::Char('k'),
-                ctrl: true
-            }),
-            Some(Action::Palette)
-        );
+        // Uppercase, because terminals only ever report the lowercase one.
+        let (km, warnings) = Keymap::new(&over(&[("palette", "ctrl-K")]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let chord = Key {
+            name: Name::Char('k'),
+            ctrl: true,
+        };
+        assert_eq!(km.action(chord), Some(Action::Palette));
         assert_eq!(km.action(Key::ch('k')), Some(Action::Up));
     }
 
     #[test]
-    fn an_unparseable_override_warns_and_keeps_the_default() {
-        let (km, warnings) = Keymap::new(&over(&[("down", "nope")]));
-        assert_eq!(km.key_for(Action::Down), "j");
-        assert!(
-            warnings.iter().any(|w| w.contains("keys.down")),
-            "{warnings:?}"
-        );
+    fn a_key_that_cannot_be_bound_warns_and_keeps_the_default() {
+        for spec in ["nope", "", "enter", "pgdn", "esc", "ctrl-c", "ctrl-i"] {
+            let (km, warnings) = Keymap::new(&over(&[("dashboard", spec)]));
+            assert_eq!(km.key_for(Action::Dashboard), "d", "{spec}");
+            assert!(
+                warnings.iter().any(|w| w.contains("keys.dashboard")),
+                "{spec}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fixed_key_may_restate_its_own_action() {
+        let (km, warnings) = Keymap::new(&over(&[("open", "enter")]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(km.key_for(Action::Open), "enter");
     }
 
     #[test]
@@ -503,12 +565,18 @@ mod tests {
 
     #[test]
     fn a_collision_warns_and_leaves_the_first_action_reachable() {
-        let (km, warnings) = Keymap::new(&over(&[("up", "j")]));
-        assert!(
-            warnings.iter().any(|w| w.contains("both bound")),
-            "{warnings:?}"
-        );
-        assert_eq!(km.action(Key::ch('j')), Some(Action::Down));
+        for pair in [
+            [("down", "x"), ("up", "x")],
+            [("down", " "), ("up", "space")],
+        ] {
+            let (km, warnings) = Keymap::new(&over(&pair));
+            assert!(
+                warnings.iter().any(|w| w.contains("both bound")),
+                "{warnings:?}"
+            );
+            let key = Key::parse(pair[0].1).unwrap();
+            assert_eq!(km.action(key), Some(Action::Down));
+        }
     }
 
     #[test]
@@ -527,39 +595,26 @@ mod tests {
     }
 
     #[test]
-    fn tui_only_rows_are_flagged_out_of_the_web_overlay() {
-        let km = Keymap::default();
-        let row = |what: &str| km.help().into_iter().find(|r| r.2 == what).expect("row");
-        assert!(
-            !row("regenerate the web bundle and open it").3,
-            "`o` is TUI-only"
-        );
-        assert!(!row("expand session detail").3, "`tab` is TUI-only");
-        assert!(
-            row("move the selection, or scroll").3,
-            "motion is on both surfaces"
-        );
-    }
-
-    #[test]
     fn web_rebind_maps_the_new_key_and_retires_the_old() {
-        let (km, _) = Keymap::new(&over(&[("down", "n")]));
-        let r = km.web_rebind();
-        assert_eq!(r.get("n").map(String::as_str), Some("j"));
-        assert_eq!(r.get("j").map(String::as_str), Some(""));
-    }
-
-    #[test]
-    fn web_rebind_is_empty_when_nothing_was_rebound() {
-        assert_eq!(Keymap::default().web_rebind(), BTreeMap::new());
-    }
-
-    #[test]
-    fn tui_only_actions_stay_out_of_the_web_rebind() {
-        let (km, _) = Keymap::new(&over(&[("web", "W")]));
-        assert!(
-            km.web_rebind().is_empty(),
-            "`o` is TUI-only; the bundle has no binding to move"
+        assert_eq!(web(&[("down", "n")]), over(&[("n", "j"), ("j", "")]));
+        assert_eq!(web(&[("down", "end")]), over(&[("End", "j"), ("j", "")]));
+        assert_eq!(
+            web(&[("down", "k"), ("up", "j")]),
+            over(&[("j", "k"), ("k", "j")])
         );
+    }
+
+    #[test]
+    fn web_and_tui_agree_on_which_duplicate_wins() {
+        assert_eq!(
+            web(&[("down", "x"), ("up", "x")]),
+            over(&[("x", "j"), ("j", ""), ("k", "")])
+        );
+    }
+
+    #[test]
+    fn web_rebind_ignores_defaults_and_tui_only_actions() {
+        assert_eq!(web(&[]), BTreeMap::new());
+        assert_eq!(web(&[("web", "W")]), BTreeMap::new());
     }
 }

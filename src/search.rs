@@ -1,12 +1,14 @@
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
 
+/// Case- and accent-insensitive substring search. Every word of the
+/// query must appear; titles run to 200 characters, where a fuzzy
+/// subsequence would match nearly all of them.
 pub struct Searcher {
     matcher: Matcher,
     // Compiled pattern + the query it was compiled from. The TUI calls
-    // `score()` once per candidate per keystroke (~hundreds of calls per
-    // letter), but the query string is the same across all of them — so
-    // we cache the parsed Pattern and rebuild only when the query changes.
+    // `score()` once per candidate per keystroke with the same query, so
+    // the pattern is rebuilt only when the query changes.
     cached: Option<(String, Pattern)>,
     // Reusable Utf32 conversion buffer to avoid allocating a Vec<char>
     // on every score() call.
@@ -22,7 +24,7 @@ impl Default for Searcher {
 impl Searcher {
     pub fn new() -> Self {
         Self {
-            matcher: Matcher::new(Config::DEFAULT.match_paths()),
+            matcher: Matcher::new(Config::DEFAULT),
             cached: None,
             buf: Vec::new(),
         }
@@ -39,7 +41,7 @@ impl Searcher {
                     query,
                     CaseMatching::Ignore,
                     Normalization::Smart,
-                    AtomKind::Fuzzy,
+                    AtomKind::Substring,
                 );
                 self.cached = Some((query.to_string(), p));
                 // Safe: we just inserted Some.
@@ -55,5 +57,20 @@ impl Searcher {
 
     pub fn matches(&mut self, query: &str, haystack: &str) -> bool {
         self.score(query, haystack).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Searcher;
+
+    #[test]
+    fn every_word_must_appear_whole() {
+        let title = "Look at the Authentication flow and fix the refresh logic";
+        let mut s = Searcher::new();
+        assert!(s.matches("auth", title));
+        assert!(s.matches("refresh AUTH", title));
+        assert!(!s.matches("redis", title), "letters in order aren't a hit");
+        assert!(!s.matches("auth redis", title));
     }
 }
