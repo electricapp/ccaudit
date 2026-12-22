@@ -9,7 +9,11 @@
 [advisories]
 yanked = "deny"
 # `unmaintained`/`vulnerability` severities are evaluated by default; a
-# new advisory against the committed lockfile fails the run.
+# new advisory against the committed lockfile fails the run. One accepted
+# here goes in .cargo/audit.toml too.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no known vulnerability and no successor version; --locale needs its locale tables" },
+]
 
 [licenses]
 allow = [

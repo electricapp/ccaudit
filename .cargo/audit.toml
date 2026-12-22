@@ -1,0 +1,3 @@
+# Advisories accepted by `cargo audit`, for the reasons given in deny.toml.
+[advisories]
+ignore = ["RUSTSEC-2026-0543"]
