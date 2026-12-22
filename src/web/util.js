@@ -31,18 +31,19 @@ function ft(n) {
 // src/web.rs — divergence shows up as a query that silently matches
 // nothing. Cases pinned in test.js. Kept: >=3 chars containing a letter;
 // >=2 if any char is non-ASCII; all-digit runs of 2-6 chars.
+// \p{Alphabetic}, not \p{L}: vowel signs in Indic and Thai words are marks.
+const RE_WORD = /[\p{Alphabetic}\p{N}_]+/gu;
 function tokenize(text) {
   const out = [];
-  for (const run of String(text || '')
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}_]+/u)) {
-    if (!run) continue;
-    const chars = [...run];
-    const n = chars.length;
-    const hasLetter = /\p{L}/u.test(run);
-    const nonAscii = chars.some((c) => c.codePointAt(0) > 127);
-    const keep = hasLetter ? n >= 3 || (nonAscii && n >= 2) : n >= 2 && n <= 6 && /^\d+$/.test(run);
-    if (keep) out.push(run);
+  for (const [word] of String(text || '').matchAll(RE_WORD)) {
+    // Char by char, as the indexer does: lowercasing a whole string turns
+    // a word-final Σ into ς.
+    const term = Array.from(word, (c) => c.toLowerCase()).join('');
+    const n = [...term].length;
+    const keep = /\p{Alphabetic}/u.test(term)
+      ? n >= 3 || (n >= 2 && /[^\0-\x7f]/.test(term))
+      : /^\d{2,6}$/.test(term);
+    if (keep) out.push(term);
   }
   return out;
 }

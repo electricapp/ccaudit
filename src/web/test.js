@@ -222,6 +222,16 @@
     it('keeps 2-char non-ascii words', () => eq(tokenize('日本').join(','), '日本'));
     it('keeps accented latin', () => eq(tokenize('café').join(','), 'café'));
     it('alphanumeric words survive', () => eq(tokenize('oauth2 utf8').join(','), 'oauth2,utf8'));
+    it('keeps vowel signs inside words', () => {
+      eq(tokenize('हिन्दी में').join(','), 'हिन,दी,में');
+      eq(tokenize('สวัสดีครับ').join(','), 'สวัสดีครับ');
+      eq(tokenize('தமிழ் বাংলা').join(','), 'தமிழ,বাংলা');
+    });
+    it('lowercases char by char', () => {
+      eq(tokenize('İstanbul').join(','), 'i\u0307stanbul');
+      eq(tokenize('ΟΔΟΣ οδός').join(','), 'οδοσ,οδός');
+      eq(tokenize('STRASSE Straße').join(','), 'strasse,straße');
+    });
     it('empty and nullish are safe', () => {
       eq(tokenize('').join(','), '');
       eq(tokenize(null).join(','), '');
