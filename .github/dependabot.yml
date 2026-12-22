@@ -13,20 +13,10 @@ updates:
     labels: ["dependencies", "rust"]
 
   # Web-asset dev tooling (eslint / prettier / stylelint pinned in
-  # the top-level package.json).
+  # the top-level package.json). npm/ccaudit has no entry: it depends
+  # only on our own platform packages, versioned by `make sync-versions`.
   - package-ecosystem: npm
     directory: "/"
-    schedule:
-      interval: daily
-    cooldown:
-      default-days: 7
-    open-pull-requests-limit: 99
-    labels: ["dependencies", "npm"]
-
-  # Main npm wrapper package (tiny JS shim that locates and execs the
-  # bundled native binary at install time).
-  - package-ecosystem: npm
-    directory: "/npm/ccaudit"
     schedule:
       interval: daily
     cooldown:
