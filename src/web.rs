@@ -36,8 +36,6 @@ struct IndexSession<'a> {
     first_user_msg: Option<&'a str>,
     started_at: Option<String>,
     ended_at: Option<String>,
-    turn_count: usize,
-    model: Option<std::borrow::Cow<'a, str>>,
     msg_count: u32,
     /// Messages, under `s/`.
     file: &'a str,
@@ -967,8 +965,6 @@ fn index_session<'a>(
         first_user_msg: session.first_user_msg.as_deref(),
         started_at: session.started_at.map(|t| t.to_rfc3339()),
         ended_at: session.ended_at.map(|t| t.to_rfc3339()),
-        turn_count: session.turn_count,
-        model: session.model.as_deref().map(|m| source.normalize_model(m)),
         msg_count: session.msg_count,
         file: &ps.filename,
         usage: row_of
