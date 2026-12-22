@@ -266,7 +266,7 @@ Report subcommands accept `--json` (structured) or `--plain` (tab-separated) for
 ## Features
 
 - **Daily / weekly / monthly / session / blocks** reports, plus a compact `statusline` for shell prompts
-- **TUI browser** — keyboard-driven navigation, fuzzy search, message viewer, dashboard (`d`), resume (`c`)
+- **TUI browser** — keyboard-driven navigation, title search, message viewer, dashboard (`d`), resume (`c`)
 - **Web dashboard** — tables with sortable columns, pie/histogram/heatmap charts, full message viewer, URL routing (`/p/{slug}/s/{uuid}`)
 - **Scope-aware**: press `d` from any view and the dashboard reflects just that project or session
 - **Per-token-type cost breakdown** on hover
@@ -294,17 +294,24 @@ cargo install ccaudit --features full          # tui + web + locale (default omi
 
 ## TUI keybindings
 
-| key                | action                                    |
-| ------------------ | ----------------------------------------- |
-| `↑`/`↓` or `k`/`j` | move selection                            |
-| `Enter` or `→`     | open                                      |
-| `←` or `Esc`       | back                                      |
-| `/`                | search                                    |
-| `d`                | toggle dashboard (scoped to current view) |
-| `c`                | `claude -r <id>` — resume this session    |
-| `o`                | open the web view                         |
-| `r`                | reset all filters / scope                 |
-| `q`                | quit                                      |
+| key                    | action                                                                        |
+| ---------------------- | ----------------------------------------------------------------------------- |
+| `↑`/`↓` or `k`/`j`     | move the selection, or scroll                                                 |
+| `g`/`G`                | first / last row, or top / bottom                                             |
+| `PgUp`/`PgDn`          | page                                                                          |
+| `Enter`, `→` or `l`    | open                                                                          |
+| `←`, `h`, `Esc` or `q` | back; `Esc` and `q` clear a filter first, and exit from the project list      |
+| `/`                    | filter the list by words in its titles                                        |
+| `r`                    | clear the filters and widen the dashboard to every project                    |
+| `Tab`                  | expand session detail                                                         |
+| `d`                    | toggle the dashboard for what's on screen: everything, a project or a session |
+| `c`                    | resume the session: `claude -r <id>`, or `codex resume <id>`                  |
+| `o`                    | regenerate the web view and open it                                           |
+| `:`                    | command palette                                                               |
+| `?`                    | key reference                                                                 |
+| `Ctrl-C`               | quit                                                                          |
+
+`[keys]` in the config moves any of the letters, symbols and `Tab`. The other keys are fixed.
 
 ## Web dashboard keys
 
