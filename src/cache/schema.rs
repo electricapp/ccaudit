@@ -36,7 +36,7 @@ pub struct Header {
     pub num_usage: u32,
     pub num_models: u32,
     pub num_projects: u32,
-    pub _pad: u32,
+    pub(super) _pad: u32,
     /// [`crate::source::prices::fingerprint`] of the tables `ModelRate`s
     /// were resolved from.
     pub prices: u64,
@@ -63,7 +63,7 @@ pub struct SessionEntry {
     /// The session's first model, for calls that name none.
     pub model_id: u16,
     pub project_id: u16,
-    pub _pad: u32,
+    pub(super) _pad: u32,
     /// [`Resume`], with offset 0 for "can't resume".
     pub resume_offset: u64,
     pub resume_tail_hash: u64,
@@ -95,7 +95,7 @@ pub struct LineEntry {
     pub cache_write: u32,
     pub cache_write_1h: u32,
     pub model_id: u16,
-    pub _pad: u16,
+    pub(super) _pad: u16,
 }
 
 impl LineEntry {

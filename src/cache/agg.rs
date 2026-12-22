@@ -4,7 +4,7 @@ use super::load::LoadedCache;
 use super::schema::UsageRow;
 use crate::source::{Rate, Source, day_to_date};
 use crate::tz::Zone;
-use crate::usage::{ModelUsage, Usage};
+use crate::usage::{Cost, ModelUsage, Usage};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 
@@ -105,6 +105,8 @@ pub struct Row {
     pub usage: Usage,
     pub models: IdSet,
     pub projects: IdSet,
+    /// Some of `usage` bills at $0 for want of a price.
+    pub unpriced: bool,
 }
 
 pub struct ModelName {
@@ -197,9 +199,11 @@ impl Rollup {
             let row = self.rows.entry(key).or_default();
             row.usage += cache.price(r);
             row.projects.insert(project);
+            let unpriced = cache.is_unpriced(r);
+            row.unpriced |= unpriced;
             if let Some(name) = self.models.get(usize::from(model)) {
                 row.models.insert(model);
-                if cache.is_unpriced(r) && !self.unpriced.contains(&name.raw) {
+                if unpriced && !self.unpriced.contains(&name.raw) {
                     let _ = self.unpriced.insert(name.raw.clone());
                 }
             }
@@ -269,7 +273,7 @@ impl LoadedCache {
         let tokens = row.tokens();
         let cost = match self.rate(row) {
             Rate::Priced(p) => p.cost(tokens),
-            Rate::Unpriced | Rate::Skipped => Default::default(),
+            Rate::Unpriced | Rate::Skipped => Cost::default(),
         };
         Usage {
             tokens,

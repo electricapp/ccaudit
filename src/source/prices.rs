@@ -47,6 +47,7 @@ struct LiteLLMEntry {
 
 // ── In-memory lookup ──
 
+#[derive(Default)]
 pub struct PricesLookup {
     // Keyed by the raw LiteLLM model name. Provider impls decide how to
     // match (exact / prefix / substring).
@@ -156,7 +157,7 @@ const fn is_name_separator(b: u8) -> bool {
 #[derive(Default)]
 struct Loaded {
     fingerprint: Option<u64>,
-    table: Option<Option<&'static PricesLookup>>,
+    table: Option<&'static PricesLookup>,
 }
 
 static LOADED: Mutex<Loaded> = Mutex::new(Loaded {
@@ -170,19 +171,19 @@ fn loaded() -> std::sync::MutexGuard<'static, Loaded> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The user's table, parsed on first use.
-pub fn get() -> Option<&'static PricesLookup> {
+/// The user's table, parsed on first use; empty when there is none.
+pub fn get() -> &'static PricesLookup {
     // Taken before the file is read: if it is replaced in between, the
     // caches built now carry the older fingerprint and are re-priced.
     let _ = fingerprint();
     // Leaked for a `&'static`: at most one table per fetch.
-    *loaded()
+    loaded()
         .table
-        .get_or_insert_with(|| load().map(|t| &*Box::leak(Box::new(t))))
+        .get_or_insert_with(|| Box::leak(Box::new(load().unwrap_or_default())))
 }
 
-/// Identifies the price tables in effect: `prices.json` as it stood when
-/// this run first looked, and the baked-in table.
+/// Identifies what prices come from: `prices.json` as it stood when this
+/// run first looked, the baked-in table, and the build that reads them.
 pub fn fingerprint() -> u64 {
     *loaded().fingerprint.get_or_insert_with(|| {
         let file = cache_path().and_then(|p| std::fs::metadata(p).ok());
@@ -192,7 +193,8 @@ pub fn fingerprint() -> u64 {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .ok()
         });
-        let mut key = format!("{:?} {:?}", modified, file.map(|m| m.len()));
+        let build = concat!(env!("CARGO_PKG_VERSION"), env!("CCAUDIT_GIT_SHA"));
+        let mut key = format!("{build} {modified:?} {:?}", file.map(|m| m.len()));
         for (model, p) in super::price_table::BUILTIN {
             let _ = write!(key, "{model}{p:?}");
         }
@@ -241,11 +243,11 @@ pub fn set_auto_fetch(on: bool, quiet: bool) {
     AUTO_FETCH_QUIET.store(quiet, Ordering::Relaxed);
 }
 
-/// Fetch LiteLLM's current prices because the tables lack `models`.
+/// Fetch `LiteLLM`'s current prices because the tables lack `models`.
 /// Returns whether there is a new `prices.json`.
 ///
 /// The names asked about are written down first, and asked about again
-/// only a day later: a model LiteLLM doesn't list would otherwise cost
+/// only a day later: a model `LiteLLM` doesn't list would otherwise cost
 /// every run a download.
 #[allow(clippy::print_stderr)]
 pub fn fetch_missing(models: &BTreeSet<&str>) -> bool {

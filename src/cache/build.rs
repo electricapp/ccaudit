@@ -59,6 +59,13 @@ pub fn build(
         old_models: vec![None; old.map_or(0, |c| c.models.len())],
         ..Builder::default()
     };
+    // The history is megabytes of lines: growing into it by doubling
+    // costs more than everything else here.
+    let gained = |i: &Input| i.parsed.as_ref().map_or(0, |p| p.lines.len());
+    let kept = old.map_or(0, |c| c.lines().len());
+    b.tables
+        .lines
+        .reserve_exact(kept + inputs.iter().map(gained).sum::<usize>());
     for input in &inputs {
         b.start_session(&input.file);
         if let (Some(old), Some(row)) = (old, input.kept) {
@@ -149,11 +156,22 @@ impl Builder {
         let Some(kept) = old.sessions().get(row) else {
             return;
         };
-        for line in old.lines().get(kept.lines()).unwrap_or_default() {
-            let model_id = self.renumber(old, line.model_id);
-            self.tables.lines.push(LineEntry { model_id, ..*line });
-        }
-        let model_id = self.renumber(old, kept.model_id);
+        let mut renumber = |id: u16| {
+            let Some(new) = self.old_models.get_mut(usize::from(id)) else {
+                return NO_MODEL;
+            };
+            *new.get_or_insert_with(|| {
+                old.models
+                    .get(usize::from(id))
+                    .map_or(NO_MODEL, |name| self.models.id(name))
+            })
+        };
+        let lines = old.lines().get(kept.lines()).unwrap_or_default();
+        self.tables.lines.extend(lines.iter().map(|line| LineEntry {
+            model_id: renumber(line.model_id),
+            ..*line
+        }));
+        let model_id = renumber(kept.model_id);
         self.cwd.push_str(old.cwd(kept));
         if let Some(s) = self.tables.sessions.last_mut() {
             s.started_ts = kept.started_ts;
@@ -161,18 +179,6 @@ impl Builder {
             s.resume_offset = kept.resume_offset;
             s.resume_tail_hash = kept.resume_tail_hash;
         }
-    }
-
-    fn renumber(&mut self, old: &LoadedCache, id: u16) -> u16 {
-        let Some(new) = self.old_models.get_mut(usize::from(id)) else {
-            return NO_MODEL;
-        };
-        let models = &mut self.models;
-        *new.get_or_insert_with(|| {
-            old.models
-                .get(usize::from(id))
-                .map_or(NO_MODEL, |name| models.id(name))
-        })
     }
 
     /// Add parsed lines to the open session. The first start time, model
