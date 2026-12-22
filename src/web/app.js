@@ -1,29 +1,31 @@
-let IDX = [],
-  // Daily rollup shipped inside index.json. Derived from the same cache
-  // preaggs the CLI usage report reads, so the heatmap and `ccaudit daily`
-  // agree to the cent. Shape: {p:[proj_names], m:[model_names], d:[day_strs],
-  // rows:[[day_idx, proj_idx, model_idx, in, out, cr, cw, cost], ...]}.
-  DAILY = null,
-  SIX = null,
-  view = 'projects',
-  prevView = null,
+// The active provider's payload and everything computed from it, replaced
+// whole by `loadSource`: nothing derived from one provider can outlive it.
+// Null until the first payload lands; #app is inert until then, so no
+// handler below runs without one.
+//   src       provider id
+//   projects  index.json's projects, each with a unique `slug`
+//   sessions  every session as {p, s, pi, si, start, end}, times in ms, in
+//             index.json order — the order search postings count in
+//   models    model names; usage rows hold positions in it
+//   postings  search word → positions into `sessions`
+//   words     the postings' words, sorted for prefix lookup
+let data = null;
+
+// Where the user is. `cp`/`cs` are positions of the project and session in
+// hand, null when there is none; the dashboard's scope is whatever they name.
+let view = 'projects',
   cp = null,
   cs = null,
+  // The search box. Two characters or more is a global search, except in a
+  // transcript, which it narrows.
   q = '',
-  sq = '',
-  msgs = null,
-  matchIdx = -1,
-  matchEls = [],
+  // The {view, cp, cs, q} an open session was opened from, for `goBack`.
+  from = null,
   sel = -1;
-// Mutated by adding/removing keys, never reassigned — const is the
-// honest declaration even though the contents change.
-const cache = {};
-// Chunked render state: renderToken bumps on every rMessages() so stale
-// idle callbacks from a prior render bail out on the token check.
-let renderToken = 0,
-  pendingGroups = null,
-  pendingCtx = null;
-let showKinds = new Set(['User', 'Assistant', 'ToolUse', 'ToolResult', 'Thinking', 'System']);
+// The open session's messages, null `msgs` until they arrive. `groups` are
+// what the view shows, in order, of which the first `drawn` are in the DOM.
+let transcript = null;
+
 // Pixels per j/k press in the scrolling views. The TUI advances three
 // terminal rows per press (`move_down`), so this is three rendered lines
 // at the message body's line-height — close enough that muscle memory
@@ -32,15 +34,18 @@ let showKinds = new Set(['User', 'Assistant', 'ToolUse', 'ToolResult', 'Thinking
 const SCROLL_STEP = 66;
 // Short label per MessageKind, used by both the filter buttons and the
 // message-group tag. One map so the two can't drift into calling the
-// same kind different things on the same screen.
+// same kind different things on the same screen. The order groups the
+// primaries first and parks the two "noise" kinds together at the end.
 const KIND_LABELS = Object.freeze({
   User: 'user',
   Assistant: 'ai',
   ToolUse: 'tool',
-  ToolResult: 'result',
   Thinking: 'think',
+  ToolResult: 'result',
   System: 'sys',
 });
+const KINDS = Object.keys(KIND_LABELS);
+const hiddenKinds = new Set();
 let detail = 'high',
   compact = false,
   dateFrom = '',
@@ -73,29 +78,23 @@ const SORT_DEFAULTS = Object.freeze({
   // matching the source JSONL). Click a header to re-sort by who/tokens.
   messages: { col: 'date', desc: false },
 });
-const DASH_LIMIT_DEFAULTS = Object.freeze({
+// Rows a table draws before its "more" chip, which adds as many again.
+// Thousands of rows take longer to lay out than a keystroke may.
+const ROW_LIMITS = Object.freeze({
+  projects: 200,
+  sessions: 200,
+  search: 200,
   dashBySession: 12,
   dashByProject: 12,
   dashByModel: Infinity,
 });
 const sortState = freshSortState();
-const dashLimit = freshDashLimit();
+const rowLimit = { ...ROW_LIMITS };
 function freshSortState() {
   const o = {};
   for (const k of Object.keys(SORT_DEFAULTS)) o[k] = { ...SORT_DEFAULTS[k] };
   return o;
 }
-function freshDashLimit() {
-  return { ...DASH_LIMIT_DEFAULTS };
-}
-// Dashboard scope: which slice of data the aggregations reflect. Set
-// when the user enters the dashboard via 'd':
-//   from landing → {kind:'all'}
-//   from a project's session list → {kind:'project',pi}
-//   from a session's messages view → {kind:'session',pi,si}
-// Reset (`r`) always restores {kind:'all'} so the universal dashboard
-// is one keystroke away.
-let dashScope = { kind: 'all' };
 // Tracks the view the previous render() painted so filter-only
 // re-renders (same view) can preserve scroll instead of snapping to top.
 let lastRenderedView = null;
@@ -129,14 +128,7 @@ const M = $('#main'),
 // on Codex rather than resolving its slug against Claude Code's tree.
 let SOURCES = [],
   SRC_DEFAULT = '',
-  src = '';
-// Absolute paths on every fetch — the SPA router puts us at arbitrary
-// URLs (e.g. /p/1/s/2) and relative paths would resolve against the
-// nested path instead of the site root, yielding "not found" on deep
-// links.
-function dataPath(rel) {
-  return '/' + src + rel;
-}
+  loadSeq = 0;
 function knownSource(id) {
   return SOURCES.some((s) => s.id === id);
 }
@@ -144,249 +136,188 @@ function srcLabel(id) {
   const e = SOURCES.find((s) => s.id === id);
   return e ? e.label : id;
 }
-
-// Fetch the active provider's payload and rebuild everything derived
-// from it. Runs at boot and on every provider switch.
-function loadSource() {
-  return Promise.all([
-    fetch(dataPath('/index.json')).then((r) => r.json()),
-    fetch(dataPath('/search.json')).then((r) => r.json()),
-  ]).then(([idx, six]) => {
-    IDX = idx.projects;
-    DAILY = idx.daily;
-    SIX = six;
-    // Everything below is indexed by position within the payload we just
-    // replaced. Per-session blobs are keyed "{pi}_{si}.json", so a
-    // leftover entry would resolve to a different session entirely.
-    for (const k of Object.keys(cache)) delete cache[k];
-    msgs = null;
-    flatMap = [];
-    buildRouteIndex();
-    populateModelFilter();
-    renderSourceDrop();
-  });
+// Absolute path: the SPA router puts us at arbitrary URLs, and a relative
+// one would resolve against e.g. /p/foo/s/ instead of the site root.
+async function fetchJson(src, name) {
+  const r = await fetch('/' + src + '/' + name);
+  if (!r.ok) throw new Error(r.status + ' for ' + r.url);
+  return r.json();
 }
 
-// Load the manifest first: it names the provider to open on, and the app
-// can't fetch a payload before it knows which directory to read.
+// Make `id` the active provider. The outgoing one stays whole and usable
+// until the new payload lands. False if it never does, or if a later call
+// has asked for another provider by then.
+async function loadSource(id) {
+  const seq = ++loadSeq;
+  if (data && data.src === id) return true;
+  try {
+    const [index, search] = await Promise.all([
+      fetchJson(id, 'index.json'),
+      fetchJson(id, 'search.json'),
+    ]);
+    if (seq !== loadSeq) return false;
+    data = buildData(id, index, search);
+  } catch (e) {
+    if (seq === loadSeq) M.innerHTML = errorState('failed to load ' + srcLabel(id), String(e));
+    return false;
+  }
+  for (const m of modelFilters) if (!modelNames().includes(m)) modelFilters.delete(m);
+  renderModelDrop();
+  renderSourceDrop();
+  return true;
+}
+function buildData(src, index, search) {
+  const projects = index.projects;
+  const slugs = uniqueSlugs(projects.map((p) => p.name));
+  projects.forEach((p, pi) => (p.slug = slugs[pi]));
+  const sessions = projects.flatMap((p, pi) =>
+    p.sessions.map((s, si) => {
+      const start = Date.parse(s.started_at),
+        end = Date.parse(s.ended_at);
+      return { p, s, pi, si, start, end };
+    })
+  );
+  return {
+    src,
+    projects,
+    sessions,
+    models: index.models,
+    postings: search.w,
+    words: Object.keys(search.w).sort(),
+  };
+}
+const UNKNOWN_MODEL = 'unknown';
+function modelName(i) {
+  return data.models[i] || UNKNOWN_MODEL;
+}
+// What the model filter offers.
+function modelNames() {
+  const unknown = data.sessions.some(({ s }) => s.usage.some((row) => row[1] < 0));
+  return [...data.models].sort().concat(unknown ? UNKNOWN_MODEL : []);
+}
+
+// The manifest names the provider to open on, so it comes first.
+$('#app').inert = true;
 fetch('/sources.json')
   .then((r) => r.json())
   .then((man) => {
     SOURCES = man.sources || [];
     SRC_DEFAULT = man.default;
-    const asked = new URLSearchParams(location.search).get('src');
-    src = knownSource(asked) ? asked : SRC_DEFAULT;
-    return loadSource();
+    return route();
   })
-  .then(() => applyPath())
-  .then(() => render())
   .catch((e) => {
     M.innerHTML = errorState('failed to load index', String(e));
   });
 
-// Switch providers. Project and session indices are payload-local, so
-// there is no meaningful "same place" to land on in the other provider's
-// tree — the switch returns to the landing view rather than guessing.
-// Filters (date, model, search) are deliberately kept: they describe
-// what the user is looking for, not which log directory it lives in.
-function setSource(id) {
-  if (id === src || !knownSource(id)) return;
-  src = id;
-  view = 'projects';
-  prevView = null;
-  cp = null;
-  cs = null;
-  sel = -1;
-  dashScope = { kind: 'all' };
-  loadSource()
-    .then(() => render())
-    .catch((e) => {
-      M.innerHTML = errorState('failed to load ' + srcLabel(id), String(e));
-    });
+// Switch providers. Positions are payload-local, so there is no meaningful
+// "same place" to land on in the other provider's tree. Filters (date,
+// model, search) are kept: they describe what the user is looking for,
+// not which log directory it lives in.
+async function setSource(id) {
+  const switching = id !== data.src;
+  if (!(await loadSource(id))) return;
+  if (switching) {
+    cp = cs = from = null;
+    sel = -1;
+    view = q.length >= 2 ? 'search' : 'projects';
+  }
+  render();
 }
 
 // ── URL routing ──
 //
-// URLs identify projects by slug and sessions by UUID, so a pasted link
+// URLs identify projects by slug and sessions by id, so a pasted link
 // reads like the thing it points at (e.g. `/p/phonon-server/s/d50e7c15…`)
 // rather than opaque numeric indices that can shuffle between builds.
 // Routes:
 //   /                                          → projects landing
 //   /p/{project-slug}                          → project's session list
-//   /p/{project-slug}/s/{session-uuid}         → session messages viewer
+//   /p/{project-slug}/s/{session-id}           → session messages viewer
 //   /dash                                      → universal dashboard
 //   /dash/p/{project-slug}                     → project-scoped dashboard
-//   /dash/p/{project-slug}/s/{session-uuid}    → session-scoped dashboard
+//   /dash/p/{project-slug}/s/{session-id}      → session-scoped dashboard
 //   /search?q=…                                → search results
-
-// slugify / fd / fc / ft / esc / hl / dn / dayStr / durMs / fdur /
-// tokenParts / costParts / tokTip / costTip all live in util.js and
-// are globals by the time this file runs (util.js is concatenated
-// ahead of app.js in the generated <script> block).
-// Lookup tables from URL tokens to numeric IDX indices. Built once
-// after the JSON loads; rebuilt only if we ever hot-reload the index.
-let projectSlugByPi = [];
-let piBySlug = new Map();
-let sessionUuidByKey = new Map(); // `${pi}:${si}` → uuid
-let siByProjectAndUuid = new Map(); // `${pi}:${uuid}` → si
-function buildRouteIndex() {
-  projectSlugByPi = new Array(IDX.length);
-  piBySlug = new Map();
-  sessionUuidByKey = new Map();
-  siByProjectAndUuid = new Map();
-  const slugCount = new Map();
-  for (let pi = 0; pi < IDX.length; pi++) {
-    let s = slugify(IDX[pi].name) || 'p' + pi;
-    // Disambiguate collisions so every slug round-trips uniquely.
-    const n = slugCount.get(s) || 0;
-    if (n > 0) s = s + '-' + (n + 1);
-    slugCount.set(s, n + 1);
-    projectSlugByPi[pi] = s;
-    piBySlug.set(s, pi);
-    for (let si = 0; si < IDX[pi].sessions.length; si++) {
-      const id = IDX[pi].sessions[si].id;
-      sessionUuidByKey.set(pi + ':' + si, id);
-      siByProjectAndUuid.set(pi + ':' + id, si);
-    }
-  }
-}
-function projectSlug(pi) {
-  return projectSlugByPi[pi] || String(pi);
-}
-function sessionUuid(pi, si) {
-  return sessionUuidByKey.get(pi + ':' + si) || String(si);
-}
-function resolveProject(slug) {
-  return piBySlug.has(slug) ? piBySlug.get(slug) : -1;
-}
-function resolveSession(pi, uuid) {
-  const key = pi + ':' + uuid;
-  return siByProjectAndUuid.has(key) ? siByProjectAndUuid.get(key) : -1;
-}
-
-function buildPath() {
-  if (view === 'sessions' && cp != null) return '/p/' + projectSlug(cp);
-  if (view === 'messages' && cp != null && cs != null)
-    return '/p/' + projectSlug(cp) + '/s/' + sessionUuid(cp, cs);
-  if (view === 'dash') {
-    if (dashScope.kind === 'session')
-      return (
-        '/dash/p/' + projectSlug(dashScope.pi) + '/s/' + sessionUuid(dashScope.pi, dashScope.si)
-      );
-    if (dashScope.kind === 'project') return '/dash/p/' + projectSlug(dashScope.pi);
-    return '/dash';
-  }
-  if (view === 'search' && sq) return '/search?q=' + encodeURIComponent(sq);
-  return '/';
-}
 // `?src=` is carried on every URL except the default provider's, so a
-// copied link reopens the provider it was taken from. Appended here (not
-// inside buildPath) so the search view's own `?q=` composes with it.
-function withSource(path) {
-  if (!src || src === SRC_DEFAULT) return path;
-  return path + (path.includes('?') ? '&' : '?') + 'src=' + encodeURIComponent(src);
+// copied link reopens the provider it was taken from.
+const ROUTE = /^(\/dash)?(?:\/p\/([^/]+)(?:\/s\/([^/]+))?)?\/?$/;
+
+// The view that shows what cp/cs name.
+function scopeView() {
+  return cs != null ? 'messages' : cp != null ? 'sessions' : 'projects';
+}
+function currentUrl() {
+  let path = view === 'dash' ? '/dash' : '';
+  if (view === 'search') path = '/search';
+  else if (cp != null) {
+    const p = data.projects[cp];
+    path += '/p/' + p.slug;
+    if (cs != null) path += '/s/' + encodeURIComponent(p.sessions[cs].id);
+  }
+  const url = new URL(path || '/', location.origin);
+  if (view === 'search') url.searchParams.set('q', q);
+  if (data.src !== SRC_DEFAULT) url.searchParams.set('src', data.src);
+  return url;
 }
 function syncUrl() {
-  const path = withSource(buildPath());
-  const cur = location.pathname + location.search;
-  if (cur !== path) history.pushState({}, '', path);
+  const url = currentUrl();
+  if (url.pathname + url.search === location.pathname + location.search) return;
+  // A query being typed is one visit to the search page, not one per key.
+  const typing = view === 'search' && location.pathname === '/search';
+  history[typing ? 'replaceState' : 'pushState']({}, '', url);
 }
-// Restore navigation state from the current URL. Async because the
-// messages view needs the session JSON fetched before it can render.
-// Slugs/UUIDs are matched greedily ([^/]+) so any URL-safe token works.
-async function applyPath() {
-  const path = location.pathname;
-  let m;
-  if ((m = path.match(/^\/dash\/p\/([^/]+)\/s\/([^/]+)\/?$/))) {
-    const pi = resolveProject(m[1]);
-    const si = pi >= 0 ? resolveSession(pi, m[2]) : -1;
-    if (pi >= 0 && si >= 0) {
-      view = 'dash';
-      dashScope = { kind: 'session', pi, si };
-      cp = pi;
-      cs = si;
-      return;
-    }
-  } else if ((m = path.match(/^\/dash\/p\/([^/]+)\/?$/))) {
-    const pi = resolveProject(m[1]);
-    if (pi >= 0) {
-      view = 'dash';
-      dashScope = { kind: 'project', pi };
-      cp = pi;
-      return;
-    }
-  } else if (path.match(/^\/dash\/?$/)) {
-    view = 'dash';
-    dashScope = { kind: 'all' };
-    return;
-  } else if ((m = path.match(/^\/p\/([^/]+)\/s\/([^/]+)\/?$/))) {
-    const pi = resolveProject(m[1]);
-    const si = pi >= 0 ? resolveSession(pi, m[2]) : -1;
-    if (pi >= 0 && si >= 0) {
-      const s = IDX[pi].sessions[si];
-      cp = pi;
-      cs = si;
-      view = 'messages';
-      if (!cache[s.file]) {
-        try {
-          const r = await fetch(dataPath('/s/' + s.file));
-          cache[s.file] = await r.json();
-        } catch (_e) {
-          view = 'projects';
-          return;
-        }
-      }
-      msgs = cache[s.file];
-      return;
-    }
-  } else if ((m = path.match(/^\/p\/([^/]+)\/?$/))) {
-    const pi = resolveProject(m[1]);
-    if (pi >= 0) {
-      cp = pi;
-      view = 'sessions';
-      return;
-    }
-  } else if (path.match(/^\/search\/?$/)) {
-    const params = new URLSearchParams(location.search);
-    sq = params.get('q') || '';
-    q = sq;
-    if (S) S.value = q;
-    view = 'search';
-    return;
-  }
-  // Unrecognized → fall through to landing.
+// Set the navigation state to what the URL names, or to the landing page
+// when it names nothing in this payload.
+function applyPath() {
+  cp = cs = from = null;
+  sel = -1;
+  q = '';
   view = 'projects';
-}
-window.addEventListener('popstate', () => {
-  // Back/forward can cross a provider boundary (?src= differs). Swap the
-  // payload before resolving the path: slugs and session UUIDs only mean
-  // anything inside the provider whose index built them.
-  const asked = new URLSearchParams(location.search).get('src') || SRC_DEFAULT;
-  let pending = Promise.resolve();
-  if (asked !== src && knownSource(asked)) {
-    src = asked;
-    pending = loadSource();
+  if (location.pathname === '/search') {
+    q = new URLSearchParams(location.search).get('q') || '';
+    if (q.length >= 2) view = 'search';
+    return;
   }
-  pending.then(() => applyPath()).then(() => render());
-});
+  const [, dash, slug, id] = location.pathname.match(ROUTE) || [];
+  if (slug) {
+    const pi = data.projects.findIndex((p) => p.slug === slug);
+    const si = id
+      ? (data.projects[pi]?.sessions || []).findIndex((s) => encodeURIComponent(s.id) === id)
+      : null;
+    if (pi < 0 || si === -1) return;
+    cp = pi;
+    cs = si;
+  }
+  view = dash ? 'dash' : scopeView();
+}
+// Show what the URL names, loading its provider first when it isn't the
+// active one: slugs and session ids only mean anything inside the provider
+// whose index built them.
+async function route() {
+  const asked = new URLSearchParams(location.search).get('src');
+  if (!(await loadSource(knownSource(asked) ? asked : SRC_DEFAULT))) return;
+  $('#app').inert = false;
+  applyPath();
+  // In its canonical form, so that render() sees nothing to push: pushing
+  // here would put an entry in front of the one Back just reached.
+  history.replaceState({}, '', currentUrl());
+  render();
+}
+window.addEventListener('popstate', route);
 
 // ── Unified table renderer ──
 //
 // One column schema for every list/aggregate view. Each row passes a
 // uniform record shape (date, identity, sessions, messages, tokens,
-// cost, duration + breakdown fields for tooltips). Headers click to
-// sort. Header label embeds the count or sum of that column across
-// visible rows so the totals don't need a separate stat bar.
+// cost, duration + a tally's fields for tooltips). Headers click to sort.
 const UCOLS = [
   { key: 'date', label: 'Date', cls: 'col-date', align: 'l', def: 'desc' },
   { key: 'identity', label: '%LBL%', cls: 'col-ident', align: 'l', def: 'asc' },
-  { key: 'sessions', label: 'Sessions', cls: 'col-sess', align: 'r', def: 'desc', sum: 'count' },
-  { key: 'messages', label: 'Messages', cls: 'col-msgs', align: 'r', def: 'desc', sum: 'count' },
-  { key: 'tokens', label: 'Tokens', cls: 'col-tok', align: 'r', def: 'desc', sum: 'count' },
-  { key: 'cost', label: 'Cost', cls: 'col-cost', align: 'r', def: 'desc', sum: 'cost' },
-  { key: 'duration', label: 'Duration', cls: 'col-dur', align: 'r', def: 'desc', sum: 'dur' },
+  { key: 'sessions', label: 'Sessions', cls: 'col-sess', align: 'r', def: 'desc' },
+  { key: 'messages', label: 'Messages', cls: 'col-msgs', align: 'r', def: 'desc' },
+  { key: 'tokens', label: 'Tokens', cls: 'col-tok', align: 'r', def: 'desc' },
+  { key: 'cost', label: 'Cost', cls: 'col-cost', align: 'r', def: 'desc' },
+  { key: 'duration', label: 'Duration', cls: 'col-dur', align: 'r', def: 'desc' },
 ];
-// tokenParts / costParts live in util.js.
 // Segmented button row used by the pie (model/tool) and histogram
 // (day/project/hour) toggles. Each entry is [value, label, key]; the
 // button matching `current` gets the `on` modifier. `handler` is the
@@ -413,8 +344,6 @@ function buildModeToggle(modes, current, handler) {
     )
     .join('');
 }
-// tokTip / costTip live in util.js.
-
 // Sort `rows` in place per `view`'s sort state. Identity sorts as a
 // case-insensitive string; everything else as numeric.
 function sortRows(rows, view) {
@@ -425,7 +354,7 @@ function sortRows(rows, view) {
   rows.sort((a, b) => {
     let av = a[k],
       bv = b[k];
-    if (k === 'identity' || k === 'date') {
+    if (k === 'identity') {
       av = String(av || '').toLowerCase();
       bv = String(bv || '').toLowerCase();
       if (av < bv) return -1 * d;
@@ -436,17 +365,43 @@ function sortRows(rows, view) {
   });
   return rows;
 }
+// Row records are a tally plus how to show it. `withProject` leads with the
+// project's name, for tables that mix projects.
+function sessionRow({ p, s, pi, si, start, tally }, withProject) {
+  const nm = dn(s);
+  return {
+    ...tally,
+    date: start,
+    identity: withProject ? p.name + ' / ' + nm : nm,
+    identityHtml: () =>
+      (withProject ? '<span class="search-proj">' + esc(p.name) + '</span> ' : '') +
+      hl(nm.length > 90 ? nm.slice(0, 87) + '...' : nm, nameMatcher()),
+    sessions: null,
+    click: 'oS(' + pi + ',' + si + ')',
+    dataSess: pi + ':' + si,
+  };
+}
+function projectRow([pi, tally]) {
+  const { name } = data.projects[pi];
+  return {
+    ...tally,
+    date: tally.last,
+    identity: name,
+    identityHtml: () => hl(name, nameMatcher()),
+    click: 'oP(' + pi + ')',
+  };
+}
+
 // Render the unified table for a given view.
 //   view       — sortState key (e.g. 'projects', 'dashByModel')
 //   identLbl   — human-readable identity-column label (e.g. 'Projects', 'Models')
 //   rows       — array of row records (see UCOLS keys)
-//   limit      — optional cap; rows beyond emit a "more" expander row
-function buildTable(view, identLbl, rows, limit) {
+// Rows beyond rowLimit[view] wait behind a "more" expander row.
+function buildTable(view, identLbl, rows) {
   sortRows(rows, view);
   const ss = sortState[view];
-  const total = rows.length;
-  const cap = limit && limit < total ? limit : total;
-  const visible = rows.slice(0, cap);
+  const hidden = Math.max(0, rows.length - rowLimit[view]);
+  const visible = rows.slice(0, rowLimit[view]);
   // Detect "degenerate" columns — every row passed null for this field.
   // Treated as label-only: no count in header, no sortable affordance,
   // dim em-dash cells. Lets a view (e.g. dashboard's by-session table)
@@ -456,10 +411,9 @@ function buildTable(view, identLbl, rows, limit) {
     if (c.key === 'date' || c.key === 'identity') continue;
     if (visible.every((r) => r[c.key] == null)) dead.add(c.key);
   }
-  // Header — plain labels (no embedded sums; we'll surface totals via
-  // a different mechanism later). Active sort column gets the .active
-  // class so the user can see which column is sorting; click-to-reverse
-  // is implicit (no arrow chrome needed).
+  // Header — plain labels. The active sort column gets the .active class
+  // so the user can see which column is sorting; click-to-reverse is
+  // implicit (no arrow chrome needed).
   // role="grid": one tab stop, arrows move inside. HTML-AAM remaps the
   // native tr/th/td roles under it, so cells need nothing of their own.
   let h = '<table class="utable" role="grid"><thead><tr>';
@@ -510,7 +464,12 @@ function buildTable(view, identLbl, rows, limit) {
         continue;
       }
       if (c.key === 'identity') {
-        h += '<td class="' + c.cls + '">' + (r.identityHtml || esc(r.identity || '')) + '</td>';
+        h +=
+          '<td class="' +
+          c.cls +
+          '">' +
+          (r.identityHtml ? r.identityHtml() : esc(r.identity)) +
+          '</td>';
         continue;
       }
       if (c.key === 'sessions') {
@@ -522,27 +481,14 @@ function buildTable(view, identLbl, rows, limit) {
         continue;
       }
       if (c.key === 'tokens') {
-        const tip = r.breakdown ? ' data-tip="' + esc(tokTip(r.breakdown)) + '"' : '';
-        const cls = c.cls + align + dimCls + (tip ? ' tipcell' : '');
-        h += '<td class="' + cls + '"' + tip + '>' + ft(r.tokens || 0) + '</td>';
+        const cls = c.cls + align + ' tipcell';
+        h += '<td class="' + cls + '" data-tip="' + tokTip(r) + '">' + ft(r.tokens) + '</td>';
         continue;
       }
       if (c.key === 'cost') {
-        const tip =
-          ' data-tip="' +
-          esc(
-            costTip(r.cost || 0, r.sessions || 0, r.messages || 0, r.tokens || 0, r.costBreakdown)
-          ) +
-          '"';
-        h +=
-          '<td class="' +
-          c.cls +
-          align +
-          ' tipcell"' +
-          tip +
-          '><span class="cost-val">' +
-          fc(r.cost || 0) +
-          '</span></td>';
+        const cls = c.cls + align + ' tipcell';
+        h += '<td class="' + cls + '" data-tip="' + esc(costTip(r)) + '">';
+        h += '<span class="cost-val">' + fc(r.cost) + '</span></td>';
         continue;
       }
       if (c.key === 'duration') {
@@ -552,50 +498,33 @@ function buildTable(view, identLbl, rows, limit) {
     }
     h += '</tr>';
   }
-  // Expander: a "▼ N more" chip extends the window by 12, "▾ All"
-  // jumps straight to fully expanded. "△ Collapse" appears once the
-  // cap has been bumped above the default, even if every row already
-  // fits — so the user has a round-trip back to the compact state.
-  const expanded =
-    limit && DASH_LIMIT_DEFAULTS[view] != null && dashLimit[view] > DASH_LIMIT_DEFAULTS[view];
-  if (limit && (total > cap || expanded)) {
+  // Expander: a "▼ N more" chip extends the window by the view's limit,
+  // "▾ All" jumps straight to fully expanded. "△ Collapse" appears once the
+  // window has grown, even if every row already fits — so the user has a
+  // round-trip back to the compact state.
+  const expanded = rowLimit[view] > ROW_LIMITS[view];
+  const chip = (action, label) =>
+    '<button type="button" class="more-chip" data-rows="' +
+    action +
+    '" data-view="' +
+    view +
+    '">' +
+    label +
+    '</button>';
+  if (hidden || expanded) {
     h += '<tr class="more-row"><td colspan="' + UCOLS.length + '">';
-    if (total > cap) {
-      const hidden = total - cap;
-      h +=
-        '<button type="button" class="more-chip" data-expand="' +
-        view +
-        '">▼ ' +
-        ft(hidden) +
-        ' more</button>';
-      h +=
-        '<button type="button" class="more-chip more-all" data-expand-all="' +
-        view +
-        '">▾ All</button>';
-    }
-    if (expanded) {
-      h +=
-        '<button type="button" class="more-chip" data-collapse="' + view + '">△ Collapse</button>';
-    }
+    if (hidden) h += chip('more', '▼ ' + ft(hidden) + ' more') + chip('all', '▾ All');
+    if (expanded) h += chip('collapse', '△ Collapse');
     h += '</td></tr>';
   }
   h += '</tbody></table>';
   return h;
 }
-function populateModelFilter() {
-  const seen = new Set();
-  IDX.forEach((p) =>
-    p.sessions.forEach((s) => {
-      if (s.model) seen.add(s.model);
-    })
-  );
-  const opts = [{ v: '', l: 'all models' }].concat([...seen].sort().map((m) => ({ v: m, l: m })));
-  renderModelDrop(MF, opts);
-}
 // Multi-select dropdown for the model filter. "All models" highlights
 // when the Set is empty; individual rows highlight + show a checkmark
 // (CSS) when present in the Set.
-function renderModelDrop(root, opts) {
+function renderModelDrop() {
+  const opts = [{ v: '', l: 'all models' }, ...modelNames().map((m) => ({ v: m, l: m }))];
   let h =
     '<button type="button" class="drop-btn" aria-haspopup="listbox" aria-expanded="false">' +
     esc(modelLabel()) +
@@ -617,7 +546,7 @@ function renderModelDrop(root, opts) {
       '</div>';
   }
   h += '</div>';
-  root.innerHTML = h;
+  MF.innerHTML = h;
 }
 // Single-select dropdown for the provider. Always rendered, even when
 // the machine only has one provider's logs — the control is what makes
@@ -626,10 +555,9 @@ function renderModelDrop(root, opts) {
 // The provider the bundle opened with is marked so `reset`'s destination
 // is visible without pressing it.
 function renderSourceDrop() {
-  if (!SF) return;
   let h =
     '<button type="button" class="drop-btn" aria-haspopup="listbox" aria-expanded="false">' +
-    esc(srcLabel(src)) +
+    esc(srcLabel(data.src)) +
     '<span class="drop-arr" aria-hidden="true">▾</span></button>';
   h += '<div class="drop-menu hidden" role="listbox" aria-label="provider">';
   for (const o of SOURCES) {
@@ -638,9 +566,9 @@ function renderSourceDrop() {
       : 'no sessions';
     h +=
       '<div class="drop-item' +
-      (o.id === src ? ' on' : '') +
+      (o.id === data.src ? ' on' : '') +
       '" role="option" tabindex="-1" aria-selected="' +
-      (o.id === src ? 'true' : 'false') +
+      (o.id === data.src ? 'true' : 'false') +
       '" data-v="' +
       esc(o.id) +
       '">' +
@@ -660,42 +588,22 @@ function modelLabel() {
 }
 // Dropdown click: toggle (or, on the "all models" row, clear). Keep the
 // menu open so users can pick several without reopening it each time.
-// Read back the dropdown's current option list from the DOM. Used
-// by the mutation helpers below to rebuild the dropdown without
-// reassembling the full option list from IDX each time.
-function modelDropOpts() {
-  if (!MF) return [];
-  return [...MF.querySelectorAll('.drop-item')].map((i) => ({
-    v: i.dataset.v,
-    l: i.textContent,
-  }));
-}
 function toggleModelFilter(m) {
-  if (!m) {
-    modelFilters.clear();
-  } else if (modelFilters.has(m)) {
-    modelFilters.delete(m);
-  } else {
-    modelFilters.add(m);
-  }
-  if (MF) {
-    const hadFocus = dropHasFocus();
-    renderModelDrop(MF, modelDropOpts());
-    openDrop(MF);
-    // Rebuilt in place, so focus has to be put back.
-    if (hadFocus) {
-      const again = [...MF.querySelectorAll('.drop-item')].find((i) => i.dataset.v === (m || ''));
-      if (again) again.focus();
-    }
-  }
+  if (!m) modelFilters.clear();
+  else if (!modelFilters.delete(m)) modelFilters.add(m);
+  const hadFocus = dropHasFocus();
+  renderModelDrop();
+  openDrop(MF);
+  // Rebuilt in place, so focus has to be put back.
+  if (hadFocus) [...MF.querySelectorAll('.drop-item')].find((i) => i.dataset.v === m).focus();
   render();
 }
 // Drill-in click (row or pie slice): replace the filter with just this
 // model. Closes the dropdown menu since this is a navigational action.
 function setModelFilterOnly(m) {
   modelFilters.clear();
-  if (m) modelFilters.add(m);
-  if (MF) renderModelDrop(MF, modelDropOpts());
+  modelFilters.add(m);
+  renderModelDrop();
   render();
 }
 function setSingleDay(day) {
@@ -707,8 +615,8 @@ function setSingleDay(day) {
   syncPresets();
   render();
 }
-// Clear every active filter: date range, model, search, kind toggles,
-// detail level, compact. Snaps the user back to the unfiltered view.
+// Back to baseline: every filter, sort, row limit, detail setting, the
+// dashboard's scope and the provider.
 function resetAll() {
   dateFrom = '';
   dateTo = '';
@@ -717,58 +625,39 @@ function resetAll() {
   applyDateBounds();
   syncPresets();
   modelFilters.clear();
-  if (MF) {
-    const opts = modelDropOpts();
-    if (opts.length) renderModelDrop(MF, opts);
-  }
+  renderModelDrop();
   q = '';
-  sq = '';
-  S.value = '';
-  showKinds = new Set(['User', 'Assistant', 'ToolUse', 'ToolResult', 'Thinking', 'System']);
+  // A session opened from the results page highlights its query.
+  if (from && from.view === 'search') from = null;
+  if (view === 'search') view = scopeView();
+  if (view === 'dash') cp = cs = null;
+  hiddenKinds.clear();
   detail = 'high';
   compact = false;
-  // Reset always returns the dashboard to its universal scope, even
-  // if invoked from another view — so 'r' is the unconditional escape
-  // hatch back to "everything" from any view.
-  dashScope = { kind: 'all' };
-  // Reset table sort selections and dashboard expand caps back to the
-  // factory defaults so 'r' is a true "back to baseline" key.
   Object.assign(sortState, freshSortState());
-  Object.assign(dashLimit, freshDashLimit());
-  // Provider is part of that baseline: reset returns to the one `ccaudit
-  // web` opened with. Last, because setSource renders once its payload
-  // lands — rendering here first would paint the outgoing provider's
-  // list for a frame.
-  if (src !== SRC_DEFAULT && knownSource(SRC_DEFAULT)) {
-    setSource(SRC_DEFAULT);
-    return;
-  }
-  render();
+  Object.assign(rowLimit, ROW_LIMITS);
+  // Last: it renders, once the default provider's payload is in place.
+  setSource(SRC_DEFAULT);
 }
-function inModel(s) {
-  return !modelFilters.size || modelFilters.has(s.model);
-}
-
-// Build flat session map once IDX is loaded (maps flat index → {pi,si,session,project})
-let flatMap = [];
-function buildFlatMap() {
-  flatMap = [];
-  for (let pi = 0; pi < IDX.length; pi++)
-    for (let si = 0; si < IDX[pi].sessions.length; si++)
-      flatMap.push({ pi, si, s: IDX[pi].sessions[si], p: IDX[pi] });
+// The sessions of `refs` that pass the date and model filters, with what
+// they used under them.
+function selected(refs) {
+  return selectSessions(refs, {
+    from: dateFrom ? dayStart(dateFrom) : -Infinity,
+    to: dateTo ? dayStart(dateTo, 1) : Infinity,
+    models: modelFilters.size
+      ? new Set([...modelFilters].map((m) => data.models.indexOf(m))) // unknown is -1
+      : null,
+  });
 }
 
-S.addEventListener('input', (e) => {
-  q = e.target.value.toLowerCase();
-  // Switch on length alone, not on "did it match": gating on hits left an
-  // unmatchable query showing the previous list with no feedback, so the
-  // box read as broken. rSearch explains an empty result.
-  if (q.length >= 2 && view !== 'messages') {
-    sq = q;
-    view = 'search';
-  } else if (view === 'search' && q.length < 2) {
-    view = prevView || 'projects';
-    sq = '';
+S.addEventListener('input', () => {
+  q = S.value;
+  // Switch on length alone, not on "did it match": gating on hits would
+  // leave an unmatchable query showing the previous list with no feedback.
+  if (view !== 'messages') {
+    if (q.length >= 2) view = 'search';
+    else if (view === 'search') view = scopeView();
   }
   render();
 });
@@ -806,17 +695,14 @@ function applyDateBounds() {
   DT.min = dateFrom || '';
 }
 
-// Preset ranges: `days == null` clears the filter (shows everything).
-// Highlights the matching preset pill; manual edits clear the highlight.
+// Preset ranges: the last `days` days, today included; null clears the
+// filter. Highlights the matching pill; manual edits clear the highlight.
 function setDateRange(days) {
-  if (days == null) {
-    dateFrom = '';
-    dateTo = '';
-  } else {
-    const now = new Date();
-    dateTo = now.toISOString().slice(0, 10);
-    dateFrom = new Date(now.getTime() - days * 86400000).toISOString().slice(0, 10);
-  }
+  const now = new Date();
+  dateFrom = days
+    ? localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1))
+    : '';
+  dateTo = days ? localDay(now) : '';
   DF.value = dateFrom;
   DT.value = dateTo;
   applyDateBounds();
@@ -824,7 +710,7 @@ function setDateRange(days) {
   render();
 }
 function syncPresets(activeDays) {
-  document.querySelectorAll('.pbtn').forEach((b) => {
+  document.querySelectorAll('.pbtn[data-days]').forEach((b) => {
     const d = b.dataset.days;
     const on =
       (activeDays === null && d === '0') || (activeDays != null && String(activeDays) === d);
@@ -836,8 +722,9 @@ function syncPresets(activeDays) {
 // the handlers below are written against. Absent means defaults.
 const REBIND = typeof CCAUDIT_REBIND === 'undefined' ? {} : CCAUDIT_REBIND;
 
-// `e.key` alone reports Ctrl+K as plain `k`, which fired the bare `k`
-// action and let Cmd+R reset every filter on its way to reloading.
+// `e.key` alone reports Ctrl+K as plain `k`: without the chord prefix it
+// would fire the bare `k` action, and Cmd+R would reset every filter on its
+// way to reloading.
 function nk(e) {
   if (e.altKey) return '';
   const chord = e.ctrlKey || e.metaKey;
@@ -865,6 +752,7 @@ const COMPOSITE_KEYS = new Set([
 ]);
 
 document.addEventListener('keydown', (e) => {
+  if (!data) return;
   const key = nk(e);
   // Both overlays are modal.
   if ($('#palette')) {
@@ -909,7 +797,7 @@ document.addEventListener('keydown', (e) => {
     }
   }
   // n/N for match navigation in message view
-  if (view === 'messages' && sq && document.activeElement !== S) {
+  if (view === 'messages' && transcriptMatcher() && document.activeElement !== S) {
     if (key === 'n') {
       jumpMatch(1);
       e.preventDefault();
@@ -1074,10 +962,9 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// After the list-view refactor to `<table class="utable">`, data rows
-// are `<tr class="clickable">` (the `.more-row` expander is
-// deliberately excluded). The j/k/arrow navigation + enter-to-open
-// lookups all route through this.
+// Data rows are `<tr class="clickable">`, which leaves out the `.more-row`
+// expander. The j/k/arrow navigation + enter-to-open lookups all route
+// through this.
 function getRows() {
   return M.querySelectorAll('.utable tr.clickable');
 }
@@ -1202,8 +1089,7 @@ function openDrop(drop) {
   if (btn) btn.setAttribute('aria-expanded', 'true');
 }
 
-// Listbox keys: the menus used to open from the keyboard and then have
-// no way to pick anything.
+// Listbox keys: open a menu, move within it, pick, close.
 document.addEventListener('keydown', (e) => {
   const key = nk(e);
   if (!e.target.closest) return;
@@ -1261,7 +1147,7 @@ function selectedRow() {
   const key = rows[sel].getAttribute('data-sess');
   if (!key) return null;
   const [pi, si] = key.split(':').map(Number);
-  return (IDX[pi] && IDX[pi].sessions[si]) || null;
+  return data.projects[pi].sessions[si];
 }
 
 // Transient confirmation for keyboard actions that produce no visible
@@ -1329,31 +1215,24 @@ const PALETTE = [
 
 // Shared by the `c` key and the palette.
 function copyResume() {
-  const s = view === 'messages' && cp != null && cs != null ? IDX[cp].sessions[cs] : selectedRow();
-  if (!s) return false;
-  navigator.clipboard.writeText(resumeCmd(s));
-  flashToast('copied ' + resumeCmd(s));
+  const s = view === 'messages' ? data.projects[cp].sessions[cs] : selectedRow();
+  const cmd = s && resumeCmd(s);
+  if (!cmd) return false;
+  navigator.clipboard.writeText(cmd);
+  flashToast('copied ' + cmd);
   return true;
 }
 
-// Entry view sets scope: landing → universal, sessions → that project,
-// messages → that session. Pressing again round-trips, preserving cp/cs.
+// The dashboard covers what cp/cs name, so entering it from a project or a
+// session scopes it, and pressing again returns there. Search results
+// belong to no project: from there it covers everything.
 function toggleDash() {
-  if (view === 'dash') {
-    if (dashScope.kind === 'session') view = 'messages';
-    else if (dashScope.kind === 'project') view = 'sessions';
-    else {
-      view = 'projects';
-      q = '';
-      S.value = '';
-    }
-  } else {
-    if (view === 'sessions') dashScope = { kind: 'project', pi: cp };
-    else if (view === 'messages') dashScope = { kind: 'session', pi: cp, si: cs };
-    else dashScope = { kind: 'all' };
-    view = 'dash';
-    sel = -1;
+  if (view === 'search') {
+    cp = cs = null;
+    q = '';
   }
+  view = view === 'dash' ? scopeView() : 'dash';
+  sel = -1;
   render();
 }
 
@@ -1487,41 +1366,20 @@ function toggleKeyHelp() {
 function goBack() {
   sel = -1;
   if (view === 'messages') {
-    // Honor the entry point. prevView === 'dash' means the user came
-    // from the dashboard's top-sessions click; go back there.
-    if (prevView === 'dash') {
-      view = 'dash';
-      cs = null;
-      msgs = null;
-    } else if (sq) {
-      view = 'search';
-      q = sq;
-      S.value = sq;
-    } else {
-      view = 'sessions';
-      cs = null;
-      msgs = null;
-    }
-  } else if (view === 'dash') {
-    view = 'projects';
-    q = '';
-    S.value = '';
+    ({ view, cp, cs, q } = from || { view: 'sessions', cp, cs: null, q: '' });
+    from = null;
   } else if (view === 'search') {
-    view = 'projects';
     q = '';
-    sq = '';
-    S.value = '';
-  } else if (view === 'sessions') {
-    view = 'projects';
-    cp = null;
+    view = scopeView();
+  } else {
     q = '';
-    S.value = '';
+    cp = cs = null;
+    view = 'projects';
   }
   render();
 }
 
 // --- Utilities ---
-// ft / fc / fd / esc / fdur / durMs / hl / dn / dayStr all live in util.js.
 // Structured empty / error / loading markup. The three variants share
 // the same shape (icon + title + optional body) so whatever the reason
 // the main area has no rows, the user lands on a consistent layout.
@@ -1550,182 +1408,32 @@ function loadingState(label) {
     '<div class="loading" role="status" aria-live="polite">' + esc(label || 'loading…') + '</div>'
   );
 }
-// mq + inDate close over module state so they stay here.
-function mq(t) {
-  return !q || t.toLowerCase().includes(q);
+// What to filter and highlight names by in the list views, or null.
+function nameMatcher() {
+  return matcher(view === 'search' ? tokenize(q) : [q]);
 }
-function inDate(iso) {
-  if (!iso || iso.length < 10) return true;
-  const d = iso.slice(0, 10);
-  if (dateFrom && d < dateFrom) return false;
-  if (dateTo && d > dateTo) return false;
-  return true;
-}
-
-// Fenced-code syntax highlight. Splits on ```lang ... ``` blocks, tokenizes
-// inside each, escapes outside. Intentionally tiny — covers js/ts/py/rs/go/sh
-// keywords + strings + numbers + line comments. Unknown langs still get the
-// code-block styling but no keyword coloring.
-const KW = {
-  js: 'async await break case catch class const continue default delete do else export extends finally for from function if import in instanceof let new null of return super switch this throw try typeof undefined var void while yield true false',
-  ts: 'async await break case catch class const continue default delete do else enum export extends finally for from function if implements import in instanceof interface let new null of return super switch this throw try type typeof undefined var void while yield true false',
-  py: 'and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield',
-  python:
-    'and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield',
-  rs: 'as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while',
-  rust: 'as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while',
-  go: 'break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil',
-  sh: 'if then else elif fi case esac for while do done in function return exit',
-  bash: 'if then else elif fi case esac for while do done in function return exit',
-};
-function tok(code, lang) {
-  const kws = new Set((KW[lang] || '').split(/\s+/).filter(Boolean));
-  const cmt = lang === 'py' || lang === 'python' || lang === 'sh' || lang === 'bash' ? '#' : '//';
-  const n = code.length;
-  let out = '',
-    i = 0;
-  while (i < n) {
-    const c = code[i];
-    if (code.substr(i, cmt.length) === cmt) {
-      let e = code.indexOf('\n', i);
-      if (e < 0) e = n;
-      out += '<span class="cm">' + esc(code.slice(i, e)) + '</span>';
-      i = e;
-      continue;
-    }
-    if (c === '"' || c === "'" || c === '`') {
-      let j = i + 1;
-      while (j < n && code[j] !== c) {
-        if (code[j] === '\\' && j + 1 < n) j++;
-        j++;
-      }
-      out += '<span class="st">' + esc(code.slice(i, Math.min(j + 1, n))) + '</span>';
-      i = Math.min(j + 1, n);
-      continue;
-    }
-    if (c >= '0' && c <= '9') {
-      let j = i;
-      while (j < n && /[\d._xXa-fA-F]/.test(code[j])) j++;
-      out += '<span class="nm">' + esc(code.slice(i, j)) + '</span>';
-      i = j;
-      continue;
-    }
-    if (/[a-zA-Z_$]/.test(c)) {
-      let j = i;
-      while (j < n && /[a-zA-Z0-9_$]/.test(code[j])) j++;
-      const w = code.slice(i, j);
-      out += kws.has(w) ? '<span class="kw">' + esc(w) + '</span>' : esc(w);
-      i = j;
-      continue;
-    }
-    out += esc(c);
-    i++;
-  }
-  return out;
-}
-// Hoisted regex — otherwise we'd recompile it on every message render.
-const RE_FENCE = /```([a-zA-Z0-9]*)\n?([\s\S]*?)```/g;
-function hlCode(text) {
-  if (!text) return '';
-  RE_FENCE.lastIndex = 0;
-  let out = '',
-    last = 0,
-    m;
-  while ((m = RE_FENCE.exec(text)) !== null) {
-    out += esc(text.slice(last, m.index));
-    out += '<pre class="code"><code>' + tok(m[2], m[1].toLowerCase()) + '</code></pre>';
-    last = m.index + m[0].length;
-  }
-  out += esc(text.slice(last));
-  return out;
-}
-
-// --- Search engine ---
-//
-// `tokenize` lives in util.js next to its contract with the Rust indexer.
-
-// Vocabulary sorted once for prefix lookups. Scanning every key per
-// keystroke was O(vocabulary) — ~23k comparisons plus a full posting-list
-// union, growing with history, on nearly every keystroke.
-let sixKeysCache = null;
-function sixKeys() {
-  if (!sixKeysCache) sixKeysCache = Object.keys(SIX.w).sort();
-  return sixKeysCache;
-}
-
-// Union of every posting list whose word starts with `term`.
-function prefixPostings(term) {
-  const keys = sixKeys();
-  const merged = new Set();
-  for (let i = lowerBound(keys, term); i < keys.length && keys[i].startsWith(term); i++) {
-    for (const id of SIX.w[keys[i]]) merged.add(id);
-  }
-  return merged.size ? [...merged] : null;
-}
-
-function doSearch(query) {
-  if (!SIX || !query) return [];
-  if (!flatMap.length) buildFlatMap();
-  const terms = tokenize(query);
-  if (!terms.length) return [];
-  let hits = null;
-  for (let ti = 0; ti < terms.length; ti++) {
-    const term = terms[ti];
-    const isLast = ti === terms.length - 1;
-    let posting = SIX.w[term];
-    // Prefix match for last (partial) term
-    if (!posting && isLast) posting = prefixPostings(term);
-    if (!posting || !posting.length) return [];
-    if (!hits) {
-      hits = new Set(posting);
-    } else {
-      // Intersect in place — iterate the smaller set, keep what's in
-      // the larger. No intermediate arrays.
-      const other = new Set(posting);
-      const [small, big] = hits.size <= other.size ? [hits, other] : [other, hits];
-      const next = new Set();
-      for (const x of small) if (big.has(x)) next.add(x);
-      hits = next;
-    }
-    if (!hits.size) return [];
-  }
-  // Map to results, sorted by recency
-  const res = [];
-  for (const idx of hits) {
-    if (idx < flatMap.length) res.push(flatMap[idx]);
-  }
-  res.sort((a, b) => (b.s.started_at || '').localeCompare(a.s.started_at || ''));
-  return res;
-}
-
 // Is any non-default state active? Controls the reset button's
 // "actionable" look (yellow vs dim). Includes filters, but also sort
 // selections, dashboard expansion, and scope — since `r` resets all of
 // them, the button's color should reflect whether clicking will DO
 // something.
 function anyFilterActive() {
-  const KINDS = ['User', 'Assistant', 'ToolUse', 'ToolResult', 'Thinking', 'System'];
-  const allKinds = showKinds.size === KINDS.length && KINDS.every((k) => showKinds.has(k));
   // Sort drift: any view's (col, desc) differs from its default.
   const sortDrift = Object.keys(SORT_DEFAULTS).some((k) => {
     const cur = sortState[k],
       def = SORT_DEFAULTS[k];
     return cur.col !== def.col || cur.desc !== def.desc;
   });
-  // Dashboard expansion above default cap.
-  const expandDrift = Object.keys(DASH_LIMIT_DEFAULTS).some(
-    (k) => dashLimit[k] !== DASH_LIMIT_DEFAULTS[k]
-  );
+  const expandDrift = Object.keys(ROW_LIMITS).some((k) => rowLimit[k] !== ROW_LIMITS[k]);
   return !!(
     dateFrom ||
     dateTo ||
     modelFilters.size ||
     q ||
-    sq ||
-    !allKinds ||
+    hiddenKinds.size ||
     detail !== 'high' ||
     compact ||
-    dashScope.kind !== 'all' ||
+    (view === 'dash' && cp != null) ||
     sortDrift ||
     expandDrift
   );
@@ -1742,29 +1450,12 @@ function syncResetState() {
 //   session → jumps to that session's message viewer
 // "—" + .dim renders as a non-interactive placeholder when not relevant.
 function updateCrumbs() {
-  let pName = null,
-    sName = null;
-  // Inherit names from view OR from dashboard scope, since the
-  // dashboard can be project- or session-scoped while view==='dash'.
-  if (view === 'sessions' && IDX[cp]) {
-    pName = IDX[cp].name;
-  } else if (view === 'messages' && IDX[cp] && IDX[cp].sessions[cs]) {
-    pName = IDX[cp].name;
-    // Show the session UUID rather than the truncated first-message
-    // text — it's stable, copy-pasteable, and what `claude -r` takes.
-    sName = IDX[cp].sessions[cs].id;
-  } else if (view === 'dash') {
-    if (dashScope.kind === 'project' && IDX[dashScope.pi]) {
-      pName = IDX[dashScope.pi].name;
-    } else if (
-      dashScope.kind === 'session' &&
-      IDX[dashScope.pi] &&
-      IDX[dashScope.pi].sessions[dashScope.si]
-    ) {
-      pName = IDX[dashScope.pi].name;
-      sName = IDX[dashScope.pi].sessions[dashScope.si].id;
-    }
-  }
+  // Search results belong to no project, whatever cp says.
+  const p = view === 'search' ? null : data.projects[cp];
+  const pName = p && p.name;
+  // Show the session id rather than the truncated first-message text —
+  // it's stable, copy-pasteable, and what the agent resumes by.
+  const sName = p && cs != null ? p.sessions[cs].id : null;
   // A dim crumb is inert (pointer-events:none), so it drops out of the
   // tab order too rather than advertising a button that does nothing.
   const setCrumb = (el, name) => {
@@ -1787,321 +1478,137 @@ function updateCrumbs() {
     t = pName + ' — ccaudit';
   } else if (view === 'messages' && pName && sName) {
     t = sName + ' · ' + pName + ' — ccaudit';
-  } else if (view === 'search' && sq) {
-    t = 'search: ' + sq + ' — ccaudit';
+  } else if (view === 'search') {
+    t = 'search: ' + q + ' — ccaudit';
   }
   if (document.title !== t) document.title = t;
 }
-// Click handlers for the breadcrumb anchors. Wired by inline onclick
-// in index.html; no-ops when the segment is not currently populated.
+// Click handlers for the breadcrumb anchors, wired by inline onclick in
+// index.html. A crumb that names nothing is inert.
 function crumbClickP() {
-  // Resolve the target project from either current view or dash scope.
-  let pi = null;
-  if (view === 'sessions' || view === 'messages') pi = cp;
-  else if (view === 'dash' && (dashScope.kind === 'project' || dashScope.kind === 'session'))
-    pi = dashScope.pi;
-  if (pi == null || !IDX[pi]) return;
-  cp = pi;
-  cs = null;
-  view = 'sessions';
-  q = '';
-  S.value = '';
-  sel = -1;
-  render();
+  oP(cp);
 }
 function crumbClickS() {
-  let pi = null,
-    si = null;
-  if (view === 'messages') {
-    pi = cp;
-    si = cs;
-  } else if (view === 'dash' && dashScope.kind === 'session') {
-    pi = dashScope.pi;
-    si = dashScope.si;
-  }
-  if (pi == null || si == null || !IDX[pi] || !IDX[pi].sessions[si]) return;
-  oSR(pi, si);
+  oS(cp, cs);
 }
 
 // --- Render dispatcher ---
 function render() {
-  // Bump renderToken at the dispatcher so in-flight chunks from a
-  // prior messages render bail out, regardless of which view we're
-  // switching to. rMessages reads the current token (no second bump).
-  renderToken++;
+  if (S.value !== q) S.value = q;
   // Preserve scroll on intra-view re-renders (sort click, filter
   // change, "more" expansion). Only reset to 0 when the user actually
-  // navigated to a different view. Capture before any view-fn writes
-  // innerHTML; restore after.
-  const sameView = view === lastRenderedView;
-  const savedScroll = sameView ? M.scrollTop : 0;
+  // navigated to a different view. The transcript scrolls itself: it
+  // streams in, so an offset means nothing until its rows are drawn.
+  const savedScroll = view === lastRenderedView ? M.scrollTop : 0;
   B.className = view === 'projects' || view === 'dash' ? 'hidden' : '';
   if (view === 'projects') rProjects();
   else if (view === 'sessions') rSessions();
   else if (view === 'search') rSearch();
   else if (view === 'dash') rDash();
   else rMessages();
-  // Restore scroll on intra-view re-renders. This is the single place
-  // allowed to touch M.scrollTop — view functions must not reset it.
-  M.scrollTop = savedScroll;
+  if (view !== 'messages') M.scrollTop = savedScroll;
   lastRenderedView = view;
   updateCrumbs();
   syncResetState();
   syncUrl();
   retab();
 }
+// Why a list came up empty: filtered to nothing, or nothing there.
+function nothingHere(title, body) {
+  const filtered = q || dateFrom || dateTo || modelFilters.size;
+  return emptyState(
+    title,
+    filtered ? 'Nothing matches the current filters. Press r to reset.' : body
+  );
+}
 
 // --- Projects view ---
-// Recompute a project's totals over just the sessions that pass the
-// current date filter. Returns null when no sessions qualify — caller
-// hides the project in that case.
-function projectStats(p) {
-  const filtered = dateFrom || dateTo || modelFilters.size;
-  const ss = filtered ? p.sessions.filter((s) => inDate(s.started_at) && inModel(s)) : p.sessions;
-  if (!ss.length) return null;
-  let msg_count = 0,
-    cost = 0,
-    ti = 0,
-    to = 0,
-    tcr = 0,
-    tcc = 0,
-    ci = 0,
-    co = 0,
-    ccr = 0,
-    ccc = 0,
-    last = '',
-    dur = 0;
-  for (const s of ss) {
-    msg_count += s.msg_count;
-    cost += s.cost;
-    ti += s.total_input_tokens;
-    to += s.total_output_tokens;
-    tcr += s.total_cache_read;
-    tcc += s.total_cache_create;
-    ci += s.cost_input || 0;
-    co += s.cost_output || 0;
-    ccr += s.cost_cache_read || 0;
-    ccc += s.cost_cache_create || 0;
-    if (s.started_at && s.started_at > last) last = s.started_at;
-    dur += durMs(s);
-  }
-  return {
-    sessions: ss.length,
-    msg_count,
-    cost,
-    total_input: ti,
-    total_output: to,
-    total_cache_read: tcr,
-    total_cache_create: tcc,
-    cost_input: ci,
-    cost_output: co,
-    cost_cache_read: ccr,
-    cost_cache_create: ccc,
-    last_active: last || null,
-    duration_ms: dur,
-  };
-}
-
 function rProjects() {
-  const rows = [];
-  for (const p of IDX) {
-    if (!mq(p.name)) continue;
-    const st = projectStats(p);
-    if (!st) continue;
-    const i = IDX.indexOf(p);
-    rows.push({
-      date: st.last_active,
-      identity: p.name,
-      identityHtml: hl(p.name, q),
-      sessions: st.sessions,
-      messages: st.msg_count,
-      tokens: st.total_input + st.total_output + st.total_cache_read + st.total_cache_create,
-      cost: st.cost,
-      duration: st.duration_ms,
-      breakdown: {
-        input: st.total_input,
-        output: st.total_output,
-        cache_read: st.total_cache_read,
-        cache_create: st.total_cache_create,
-      },
-      costBreakdown: {
-        input: st.cost_input,
-        output: st.cost_output,
-        cache_read: st.cost_cache_read,
-        cache_create: st.cost_cache_create,
-      },
-      click: 'oP(' + i + ')',
-    });
-  }
-  if (!rows.length) {
-    M.innerHTML = emptyState(
-      'no projects',
-      dateFrom || dateTo
-        ? 'Nothing in the selected date range. Press r to reset filters.'
-        : 'No Claude Code sessions found in ~/.claude/projects yet.'
-    );
-    return;
-  }
-  M.innerHTML = buildTable('projects', 'Projects', rows);
+  const re = nameMatcher();
+  const refs = data.sessions.filter(({ p }) => !re || p.name.search(re) >= 0);
+  const rows = [...rollup(selected(refs)).projects].map(projectRow);
+  M.innerHTML = rows.length
+    ? buildTable('projects', 'Projects', rows)
+    : nothingHere('no projects', 'No ' + srcLabel(data.src) + ' sessions found yet.');
 }
 
-function oP(i) {
-  cp = i;
+function oP(pi) {
+  cp = pi;
+  cs = null;
   view = 'sessions';
   q = '';
-  S.value = '';
   sel = -1;
   render();
 }
 
 // --- Sessions view ---
 function rSessions() {
-  const p = IDX[cp];
-  const f = p.sessions.filter((s) => mq(dn(s)) && inDate(s.started_at) && inModel(s));
-  if (!f.length) {
-    M.innerHTML = emptyState(
-      'no sessions',
-      dateFrom || dateTo || modelFilters.size
-        ? 'Nothing matches the current filters. Press r to reset.'
-        : 'This project has no sessions yet.'
-    );
-    return;
-  }
-  const rows = f.map((s) => {
-    const i = p.sessions.indexOf(s);
-    const nm = dn(s);
-    const d = nm.length > 90 ? nm.slice(0, 87) + '...' : nm;
-    const tp = tokenParts(s);
-    return {
-      date: s.started_at,
-      identity: nm,
-      identityHtml: hl(d, q),
-      sessions: null,
-      messages: s.msg_count,
-      tokens: tp.sum,
-      cost: s.cost || 0,
-      duration: durMs(s),
-      breakdown: tp,
-      costBreakdown: costParts(s),
-      click: 'oS(' + i + ')',
-      dataSess: cp + ':' + i,
-    };
-  });
-  M.innerHTML = buildTable('sessions', 'Sessions', rows);
+  const re = nameMatcher();
+  const refs = data.sessions.filter(({ pi, s }) => pi === cp && (!re || dn(s).search(re) >= 0));
+  const rows = selected(refs).map((ref) => sessionRow(ref, false));
+  M.innerHTML = rows.length
+    ? buildTable('sessions', 'Sessions', rows)
+    : nothingHere('no sessions', 'This project has no sessions yet.');
 }
 
 // --- Search results view ---
 function rSearch() {
-  // A non-empty query can carry no indexable term (one letter, all
-  // punctuation). "no matches" would imply we searched.
-  if (!tokenize(sq).length) {
-    M.innerHTML = emptyState(
-      'nothing to search for',
-      'Terms need 3+ characters — 2 for non-Latin scripts, or a 2-6 digit number.'
-    );
+  const hits = searchIndex(data.words, data.postings, q);
+  if (!hits.size) {
+    // A query can carry no indexable term (all punctuation, a long
+    // number). "no matches" would imply we searched.
+    M.innerHTML = tokenize(q).length
+      ? emptyState('no matches', 'Nothing matches "' + q + '".')
+      : emptyState(
+          'nothing to search for',
+          'Terms need 3+ characters — 2 for non-Latin scripts, or a 2-6 digit number.'
+        );
     return;
   }
-  const all = doSearch(sq);
-  const res = all.filter((r) => inDate(r.s.started_at) && inModel(r.s));
-  if (!res.length) {
-    M.innerHTML = emptyState(
-      'no matches',
-      'Nothing matches "' + sq + '"' + (dateFrom || dateTo ? ' in the current date range.' : '.')
-    );
-    return;
-  }
-  const rows = res.map((r) => {
-    const nm = dn(r.s);
-    const d = nm.length > 80 ? nm.slice(0, 77) + '...' : nm;
-    const tp = tokenParts(r.s);
-    return {
-      date: r.s.started_at,
-      identity: r.p.name + ' / ' + nm,
-      identityHtml: '<span class="search-proj">' + esc(r.p.name) + '</span> ' + esc(d),
-      sessions: null,
-      messages: r.s.msg_count,
-      tokens: tp.sum,
-      cost: r.s.cost || 0,
-      duration: durMs(r.s),
-      breakdown: tp,
-      costBreakdown: costParts(r.s),
-      click: 'oSR(' + r.pi + ',' + r.si + ')',
-      dataSess: r.pi + ':' + r.si,
-    };
-  });
-  M.innerHTML = buildTable('search', 'Results', rows);
+  const refs = [...hits].map((i) => data.sessions[i]);
+  const rows = selected(refs).map((ref) => sessionRow(ref, true));
+  M.innerHTML = rows.length ? buildTable('search', 'Results', rows) : nothingHere('no matches');
 }
 
-// Open session from search results (preserve search query)
-async function oSR(pi, si) {
-  // Remember the caller (dash or search) so `goBack` returns there.
-  prevView = view === 'dash' ? 'dash' : 'search';
+// Open a session, remembering where from so `goBack` returns there.
+function oS(pi, si) {
+  if (view !== 'messages') from = { view, cp, cs, q };
   cp = pi;
   cs = si;
   view = 'messages';
-  // sq stays set — used for highlighting in message view
-  const s = IDX[cp].sessions[cs];
-  if (cache[s.file]) {
-    msgs = cache[s.file];
-    render();
-    return;
-  }
-  M.innerHTML = loadingState();
-  B.className = '';
-  try {
-    const r = await fetch(dataPath('/s/' + s.file));
-    msgs = await r.json();
-    cache[s.file] = msgs;
-    render();
-  } catch (e) {
-    M.innerHTML = errorState('failed to load session', e.message);
-  }
-}
-
-async function oS(i) {
-  cs = i;
-  prevView = 'sessions';
-  view = 'messages';
-  sq = '';
   q = '';
-  S.value = '';
-  const s = IDX[cp].sessions[i];
-  if (cache[s.file]) {
-    msgs = cache[s.file];
-    render();
-    return;
-  }
-  M.innerHTML = loadingState();
-  B.className = '';
+  sel = -1;
+  render();
+}
+
+// Fetch the messages of the session in hand. The result belongs to the
+// `transcript` this creates, so one that lands after the user has opened
+// another session is dropped with it.
+async function loadTranscript(file) {
+  const mine = (transcript = { file, msgs: null, groups: [], drawn: 0 });
   try {
-    const r = await fetch(dataPath('/s/' + s.file));
-    msgs = await r.json();
-    cache[s.file] = msgs;
-    render();
+    mine.msgs = await fetchJson(data.src, 's/' + file);
+    if (transcript === mine && view === 'messages') render();
   } catch (e) {
-    M.innerHTML = errorState('failed to load session', e.message);
+    if (transcript !== mine) return;
+    transcript = null; // opening it again retries
+    if (view === 'messages') M.innerHTML = errorState('failed to load session', String(e));
   }
 }
 
+// Every kind is in the DOM; CSS hides the ones toggled off.
 function toggleKind(k) {
-  if (showKinds.has(k)) showKinds.delete(k);
-  else showKinds.add(k);
-  // Compact regroups by kind and search (q) filters — both need a
-  // full re-render. Otherwise flip CSS class + button state; no DOM
-  // rebuild = instant.
-  if (compact || q) {
-    render();
-    return;
-  }
-  M.classList.toggle('hide-k-' + k, !showKinds.has(k));
-  document.querySelectorAll('.fbtn[data-kind="' + k + '"]').forEach((b) => {
-    b.classList.toggle('on', showKinds.has(k));
-  });
+  if (!hiddenKinds.delete(k)) hiddenKinds.add(k);
+  applyKinds();
   syncResetState();
 }
-function setDetail(v) {
-  detail = v;
-  render();
+function applyKinds() {
+  KINDS.forEach((k) => {
+    const off = hiddenKinds.has(k);
+    M.classList.toggle('hide-k-' + k, off);
+    const b = M.querySelector('.fbtn[data-kind="' + k + '"]');
+    if (b) b.classList.toggle('on', !off);
+  });
 }
 function toggleCompact() {
   compact = !compact;
@@ -2109,20 +1616,46 @@ function toggleCompact() {
 }
 
 // --- Messages view ---
+// What the open transcript is searched for, or null: the box's text as
+// typed, else the words of the results page it was opened from.
+function transcriptMatcher() {
+  if (q) return matcher([q]);
+  return from && from.view === 'search' ? matcher(tokenize(from.q)) : null;
+}
+function groupText(g) {
+  return g.length === 1 ? g[0].content : g.map((m) => m.content).join('\n\n── ── ──\n\n');
+}
+// The message a re-render should hold still, and where on screen it is:
+// the first that starts below the header. Null at the top of the pane.
+function readingAt() {
+  const list = $('#msg-list');
+  if (!list || !M.scrollTop) return null;
+  const top = $('.msg-header').getBoundingClientRect().bottom;
+  let i = 0,
+    y;
+  for (const el of list.children) {
+    const r = el.getBoundingClientRect();
+    if (r.height) y = r.top;
+    if (r.height && r.top >= top) break;
+    i++;
+  }
+  return { msg: transcript.groups[Math.min(i, transcript.drawn - 1)][0], y };
+}
+
 function rMessages() {
+  const s = data.projects[cp].sessions[cs];
+  const keep = transcript && transcript.file === s.file ? readingAt() : null;
+  if (!transcript || transcript.file !== s.file) loadTranscript(s.file);
+  const msgs = transcript.msgs;
   if (!msgs) {
     M.innerHTML = loadingState();
     return;
   }
-  const s = IDX[cp].sessions[cs];
-  const hq = sq || q; // highlight query: from global search or local search
-  // Kind filtering is applied via CSS (see toggleKind); render all
-  // kinds regardless. Only the search query (q) narrows the DOM.
-  const filtered = msgs.filter((m) => !q || mq(m.content));
-  // Apply the current kind hide classes to main so CSS filters kick in.
-  ['User', 'Assistant', 'ToolUse', 'ToolResult', 'Thinking', 'System'].forEach((k) => {
-    M.classList.toggle('hide-k-' + k, !showKinds.has(k));
-  });
+  const re = transcriptMatcher();
+  const hits = re ? msgs.filter((m) => m.content.search(re) >= 0) : [];
+  // The box narrows the list; a query carried from the results page only
+  // highlights, because its words may be messages apart.
+  const filtered = q ? hits : msgs;
 
   // Compact: merge adjacent same-kind messages into one group.
   const groups = [];
@@ -2154,14 +1687,13 @@ function rMessages() {
   }
 
   // Stat strip: per-session model/msgs/turns/tokens/cost are all visible
-  // on the dashboard now, so we don't repeat them here. Only the search-
-  // match counter (when a query is active) gets surfaced.
+  // on the dashboard, so we don't repeat them here. Only the search-match
+  // counter (when a query is active) gets surfaced.
   let h = '<div class="st">';
-  if (hq) {
-    const mc = msgs.filter((m) => m.content && m.content.toLowerCase().includes(hq)).length;
+  if (re) {
     h +=
       '<span class="match-info">' +
-      ft(mc) +
+      ft(hits.length) +
       ' matches &mdash; <kbd>n</kbd>/<kbd>N</kbd> to jump</span>';
   }
   h += '<div class="filters">';
@@ -2170,12 +1702,13 @@ function rMessages() {
   // would put it in a JS-string context, where HTML-escaping alone can't
   // stop a crafted id breaking out.
   const rcmd = resumeCmd(s);
-  h +=
-    '<button class="pbtn resume" title="copy `' +
-    esc(rcmd) +
-    '`" data-resume="' +
-    esc(rcmd) +
-    '">resume</button>';
+  if (rcmd)
+    h +=
+      '<button class="pbtn resume" title="copy `' +
+      esc(rcmd) +
+      '`" data-resume="' +
+      esc(rcmd) +
+      '">resume</button>';
   // Custom dropdown (matches site theme, no OS popup).
   h += '<div class="drop" data-drop="detail" title="detail level">';
   h +=
@@ -2202,15 +1735,9 @@ function rMessages() {
     '" title="merge adjacent same-kind"><input type="checkbox" ' +
     (compact ? 'checked' : '') +
     ' onchange="toggleCompact()">compact</label>';
-  // Button order groups the primaries (user/ai) first, then the
-  // interactive tooling (tool/think), and parks the two "noise" kinds
-  // (result/sys) together on the right.
-  ['User', 'Assistant', 'ToolUse', 'Thinking', 'ToolResult', 'System'].forEach((k) => {
-    const on = showKinds.has(k) ? 'on' : '';
+  KINDS.forEach((k) => {
     h +=
-      '<button class="fbtn ' +
-      on +
-      '" data-kind="' +
+      '<button class="fbtn" data-kind="' +
       k +
       '" onclick="toggleKind(\'' +
       k +
@@ -2263,63 +1790,52 @@ function rMessages() {
     sortAttrs('tokens') +
     'tokens</span>' +
     '</span></div>';
-  h += '<div id="msg-list">';
-  // Split render: sync prelude paints FIRST groups (extended to the
-  // first match if any), remaining groups stream in via idle callbacks.
-  // The dispatcher (render) already bumped renderToken, so stale idle
-  // callbacks from a prior render bail on their token check.
-  const myToken = renderToken;
-  pendingGroups = null;
-  pendingCtx = null;
-  const ctx = { hq, LIM, FOLD_ALL, NO_FOLD, miRef: { n: 0 } };
-  const FIRST = 30;
-  let firstCount = Math.min(FIRST, groups.length);
-  if (hq) {
-    for (let i = firstCount; i < groups.length; i++) {
-      const g = groups[i];
-      const merged =
-        g.length === 1 ? g[0].content : g.map((x) => x.content).join('\n\n── ── ──\n\n');
-      if (merged && merged.toLowerCase().includes(hq)) {
-        firstCount = i + 1;
-        break;
-      }
-    }
-  }
-  let sync = '';
-  for (let i = 0; i < firstCount; i++) sync += renderGroupHtml(groups[i], ctx);
-  h += sync;
-  h += '</div>';
+  h += '<div id="msg-list"></div>';
   M.innerHTML = h;
+  applyKinds();
 
-  if (firstCount < groups.length) {
-    pendingGroups = groups.slice(firstCount);
-    pendingCtx = ctx;
-  }
-
-  // Collect match elements and scroll to first
-  matchEls = M.querySelectorAll('.msg-match');
-  matchIdx = -1;
-  // Skip flush on the initial auto-jump: the sync prelude already
-  // extended firstCount to include the first match, so the match is
-  // guaranteed to be in matchEls. Flushing here would defeat chunking.
-  if (hq && matchEls.length) {
-    jumpMatch(1, true);
-  } else {
-    M.scrollTop = 0;
-  }
-
-  if (pendingGroups) scheduleChunks(myToken);
+  // Draw through the message to scroll to, the rest when idle: the one
+  // being read before this render, else the first match.
+  let at = keep ? groups.findIndex((g) => g.includes(keep.msg)) : -1;
+  const jump = at < 0 && re && !q;
+  if (jump) at = groups.findIndex((g) => g.includes(hits[0]));
+  transcript.groups = groups;
+  transcript.drawn = 0;
+  transcript.ctx = { re, LIM, FOLD_ALL, NO_FOLD };
+  drawGroups(Math.max(at, 0) + 30);
+  M.scrollTop = 0;
+  if (jump) jumpMatch(1);
+  else if (at >= 0) M.scrollBy(0, $('#msg-list').children[at].getBoundingClientRect().top - keep.y);
+  drawWhenIdle(groups);
 }
 
-function renderGroupHtml(grp, ctx) {
-  const { hq, LIM, FOLD_ALL, NO_FOLD, miRef } = ctx;
+// Append the next `n` groups of the transcript to the list.
+function drawGroups(n) {
+  const { groups, drawn, ctx } = transcript;
+  const next = groups.slice(drawn, drawn + n);
+  transcript.drawn += next.length;
+  $('#msg-list').insertAdjacentHTML('beforeend', next.map((g) => groupHtml(g, ctx)).join(''));
+}
+const whenIdle =
+  window.requestIdleCallback || ((cb) => setTimeout(() => cb({ timeRemaining: () => 5 }), 0));
+// Draw what is left of `groups` between frames, until a later render
+// replaces them.
+function drawWhenIdle(groups) {
+  if (transcript.drawn >= groups.length) return;
+  whenIdle((deadline) => {
+    if (view !== 'messages' || !transcript || transcript.groups !== groups) return;
+    do drawGroups(10);
+    while (transcript.drawn < groups.length && deadline.timeRemaining() > 2);
+    drawWhenIdle(groups);
+  });
+}
+
+function groupHtml(grp, { re, LIM, FOLD_ALL, NO_FOLD }) {
   const first = grp[0];
-  const mergedContent =
-    grp.length === 1 ? first.content : grp.map((x) => x.content).join('\n\n── ── ──\n\n');
-  const hasMatch = hq && mergedContent && mergedContent.toLowerCase().includes(hq);
-  // Truncate before highlighting so search mode bypasses truncation.
-  let body = mergedContent || '';
-  if (!hq && isFinite(LIM) && body.length > LIM) {
+  let body = groupText(grp);
+  const hasMatch = re && body.search(re) >= 0;
+  // A search shows every match, so it isn't truncated.
+  if (!re && body.length > LIM) {
     body = body.slice(0, LIM) + '\n… (truncated, switch detail to see more)';
   }
   const cls = first.kind === 'User' ? 'msg msg-u' : 'msg';
@@ -2340,18 +1856,7 @@ function renderGroupHtml(grp, ctx) {
   const tk = tkSum ? '<span class="msg-tk">' + ft(tkSum) + '</span>' : '';
   const tm = first.timestamp ? '<span class="msg-tm">' + fd(first.timestamp) + '</span>' : '';
   const mergeTag = grp.length > 1 ? '<span class="msg-merge">×' + grp.length + '</span>' : '';
-  // Cache the highlighted/fenced-code HTML per message when the
-  // content isn't being narrowed by search. Re-renders from filter
-  // changes (detail/compact) skip the expensive escape+regex work.
-  let ct;
-  if (hq) {
-    ct = hl(body, hq);
-  } else if (grp.length === 1 && body === mergedContent) {
-    if (first._ct === undefined) first._ct = hlCode(body);
-    ct = first._ct;
-  } else {
-    ct = hlCode(body);
-  }
+  const ct = re ? hl(body, re) : hlCode(body);
   let fold;
   if (NO_FOLD) fold = false;
   else if (FOLD_ALL) fold = first.kind !== 'User' && !hasMatch;
@@ -2375,7 +1880,7 @@ function renderGroupHtml(grp, ctx) {
     tk +
     '</span>';
   if (fold) {
-    const preview = esc((body || '').split('\n')[0].slice(0, 120));
+    const preview = esc(body.slice(0, 120).split('\n')[0]);
     out =
       '<details class="' +
       cls +
@@ -2402,9 +1907,7 @@ function renderGroupHtml(grp, ctx) {
       matchCls +
       '" data-msgkind="' +
       first.kind +
-      '" ' +
-      (hasMatch ? 'data-mi="' + miRef.n + '"' : '') +
-      '><div class="msg-h">' +
+      '"><div class="msg-h">' +
       mergeTag +
       meta +
       '</div><div class="msg-b' +
@@ -2413,432 +1916,51 @@ function renderGroupHtml(grp, ctx) {
       ct +
       '</div></div>';
   }
-  if (hasMatch) miRef.n++;
   return out;
 }
 
-function scheduleChunks(myToken) {
-  const ric =
-    window.requestIdleCallback || ((cb) => setTimeout(() => cb({ timeRemaining: () => 5 }), 0));
-  const tick = (deadline) => {
-    if (renderToken !== myToken || !pendingGroups) return;
-    const hasIdle = deadline && typeof deadline.timeRemaining === 'function';
-    let html = '',
-      rendered = 0;
-    while (pendingGroups.length && rendered < 50 && (!hasIdle || deadline.timeRemaining() > 2)) {
-      html += renderGroupHtml(pendingGroups.shift(), pendingCtx);
-      rendered++;
-    }
-    if (html) {
-      const list = document.getElementById('msg-list');
-      if (list) list.insertAdjacentHTML('beforeend', html);
-    }
-    if (pendingGroups.length) ric(tick);
-    else {
-      pendingGroups = null;
-      pendingCtx = null;
-      matchEls = M.querySelectorAll('.msg-match');
-    }
-  };
-  ric(tick);
-}
-
-function flushAllPending() {
-  if (!pendingGroups || !pendingGroups.length) return;
-  let html = '';
-  for (const g of pendingGroups) html += renderGroupHtml(g, pendingCtx);
-  pendingGroups = null;
-  pendingCtx = null;
-  const list = document.getElementById('msg-list');
-  if (list) list.insertAdjacentHTML('beforeend', html);
-  matchEls = M.querySelectorAll('.msg-match');
-}
-
-function jumpMatch(dir, noFlush) {
-  // On a user-driven jump (n/N keypress), matches in later chunks
-  // aren't in the DOM yet — flush so navigation never silently skips
-  // a match. The initial auto-jump from rMessages passes noFlush since
-  // the sync prelude already included the first match.
-  if (!noFlush && pendingGroups && pendingGroups.length) flushAllPending();
-  const n = matchEls.length;
-  if (!n) return;
-  // Remove highlight from current (may be stale after re-render).
-  if (matchIdx >= 0 && matchIdx < n) matchEls[matchIdx].classList.remove('msg-focus');
-  // Modular arithmetic keeps index valid even when dir has large
-  // magnitude or the DOM shrank since last call.
-  matchIdx = (((matchIdx + dir) % n) + n) % n;
-  const el = matchEls[matchIdx];
-  if (!el) return;
+// Focus the next (1) or previous (-1) match, skipping hidden kinds.
+function jumpMatch(dir) {
+  const cur = M.querySelector('.msg-focus');
+  // rMessages draws through the first match; going further needs them all.
+  if (cur || dir < 0) drawGroups(Infinity);
+  const els = [...M.querySelectorAll('.msg-match')].filter((el) => el.offsetParent);
+  if (!els.length) return;
+  if (cur) cur.classList.remove('msg-focus');
+  const i = els.indexOf(cur);
+  const el = els[i < 0 ? (dir > 0 ? 0 : els.length - 1) : (i + dir + els.length) % els.length];
   el.classList.add('msg-focus');
-  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  el.scrollIntoView({ block: 'center', behavior: cur ? 'smooth' : 'instant' });
   if (el.tagName === 'DETAILS') el.open = true;
-}
-
-// --- Dashboard aggregation (memoized) ---
-//
-// Single walk over every session in scope, producing the bundle of
-// derived structures the dashboard consumes (totals, by-model,
-// by-project, by-day, by-hour, top-N sessions). Cached because none of
-// the dashboard's interactive affordances (sort, expand, navigation
-// back) actually change the underlying numbers — only filter changes do.
-let dashAggCache = null,
-  dashAggKey = '';
-function dashAggKeyOf() {
-  return JSON.stringify({
-    s: dashScope,
-    df: dateFrom,
-    dt: dateTo,
-    m: [...modelFilters].sort(),
-  });
-}
-function computeDashAgg() {
-  const k = dashAggKeyOf();
-  if (dashAggCache && dashAggKey === k) return dashAggCache;
-  let ts = 0,
-    tm = 0,
-    tc = 0,
-    ti = 0,
-    to = 0,
-    tcr = 0,
-    tcc = 0;
-  const byProject = [];
-  const byModel = {};
-  const byDay = {};
-  let earliest = null,
-    latest = null;
-  const byProjectMap = {};
-  const byHour = {};
-  const byTool = {};
-  const activeDays = new Set();
-  let projCount = 0;
-  let maxDayTokens = 0;
-  const allSessions = [];
-  for (let h = 0; h < 24; h++)
-    byHour[h] = { input: 0, output: 0, cache_read: 0, cache_create: 0, _cost: 0, _count: 0 };
-  IDX.forEach((p, pi) => {
-    if ((dashScope.kind === 'project' || dashScope.kind === 'session') && pi !== dashScope.pi)
-      return;
-    let pc = 0,
-      psess = 0,
-      pmsgs = 0,
-      ptok = 0,
-      pin = 0,
-      pout = 0,
-      pcr = 0,
-      pcc = 0,
-      pci = 0,
-      pco = 0,
-      pccr = 0,
-      pccc = 0,
-      pLast = '',
-      pdur = 0;
-    p.sessions.forEach((s, si) => {
-      if (dashScope.kind === 'session' && si !== dashScope.si) return;
-      if (!inDate(s.started_at) || !inModel(s)) return;
-      allSessions.push({ s, p: p.name, pi, si });
-      const tin = s.total_input_tokens || 0;
-      const tout = s.total_output_tokens || 0;
-      const tcache_r = s.total_cache_read || 0;
-      const tcache_w = s.total_cache_create || 0;
-      const tcost = s.cost || 0;
-      const ci = s.cost_input || 0;
-      const co = s.cost_output || 0;
-      const ccr = s.cost_cache_read || 0;
-      const ccc = s.cost_cache_create || 0;
-      const tokSum = tin + tout + tcache_r + tcache_w;
-      const sdur = durMs(s);
-      ts++;
-      tm += s.msg_count;
-      tc += tcost;
-      ti += tin;
-      to += tout;
-      tcr += tcache_r;
-      tcc += tcache_w;
-      pc += tcost;
-      psess++;
-      pmsgs += s.msg_count;
-      ptok += tokSum;
-      pdur += sdur;
-      pin += tin;
-      pout += tout;
-      pcr += tcache_r;
-      pcc += tcache_w;
-      pci += ci;
-      pco += co;
-      pccr += ccr;
-      pccc += ccc;
-      if (s.started_at && s.started_at > pLast) pLast = s.started_at;
-      const mod = s.model || 'unknown';
-      const mRec =
-        byModel[mod] ||
-        (byModel[mod] = {
-          sessions: 0,
-          msgs: 0,
-          tokens: 0,
-          cost: 0,
-          lastActive: '',
-          input: 0,
-          output: 0,
-          cache_read: 0,
-          cache_create: 0,
-          duration: 0,
-          cost_input: 0,
-          cost_output: 0,
-          cost_cache_read: 0,
-          cost_cache_create: 0,
-        });
-      mRec.sessions++;
-      mRec.msgs += s.msg_count;
-      mRec.tokens += tokSum;
-      mRec.cost += tcost;
-      mRec.input += tin;
-      mRec.output += tout;
-      mRec.cache_read += tcache_r;
-      mRec.cache_create += tcache_w;
-      mRec.duration += sdur;
-      mRec.cost_input += ci;
-      mRec.cost_output += co;
-      mRec.cost_cache_read += ccr;
-      mRec.cost_cache_create += ccc;
-      if (s.started_at && s.started_at > mRec.lastActive) mRec.lastActive = s.started_at;
-      // msgs + session counts per day are still keyed on `started_at`
-      // (a session is "one session" regardless of how it's distributed
-      // across midnights). Token + cost bucketing is handled below in
-      // the DAILY.rows pass so cross-midnight tokens attribute to the
-      // calendar day the message actually landed on.
-      const startDay = dayStr(s.started_at);
-      if (startDay) {
-        const dRec = byDay[startDay] || (byDay[startDay] = emptyDay());
-        dRec.msgs += s.msg_count;
-        dRec.sessions++;
-        activeDays.add(startDay);
-      }
-      const rows = s.hourly;
-      if (rows && rows.length) {
-        let sessTok = 0;
-        for (const r of rows) sessTok += r[1] + r[2] + r[3] + r[4];
-        const costPerTok = sessTok > 0 ? tcost / sessTok : 0;
-        for (const r of rows) {
-          // UTC hour — the heatmap/day buckets key on UTC days (same
-          // as DAILY and the CLI), so the hour chart must match or the
-          // dashboard panels disagree about where tokens landed.
-          const hour = new Date(r[0] * 1000).getUTCHours();
-          const b = byHour[hour];
-          b.input += r[1];
-          b.output += r[2];
-          b.cache_read += r[3];
-          b.cache_create += r[4];
-          b._cost += (r[1] + r[2] + r[3] + r[4]) * costPerTok;
-          b._count++;
-        }
-      }
-      // Tool invocation counts — summed across the in-scope sessions
-      // and rendered as the pie's "by tool" mode.
-      if (s.tool_counts) {
-        for (const [name, n] of Object.entries(s.tool_counts)) {
-          byTool[name] = (byTool[name] || 0) + n;
-        }
-      }
-    });
-    if (psess > 0) {
-      projCount++;
-      byProject.push({
-        name: p.name,
-        pi,
-        sessions: psess,
-        msgs: pmsgs,
-        tokens: ptok,
-        cost: pc,
-        lastActive: pLast,
-        input: pin,
-        output: pout,
-        cache_read: pcr,
-        cache_create: pcc,
-        duration: pdur,
-        cost_input: pci,
-        cost_output: pco,
-        cost_cache_read: pccr,
-        cost_cache_create: pccc,
-      });
-      byProjectMap[p.name] = {
-        input: pin,
-        output: pout,
-        cache_read: pcr,
-        cache_create: pcc,
-        cost: pc,
-        msgs: pmsgs,
-        sessions: psess,
-        tokens: ptok,
-      };
-    }
-  });
-  // Token + cost per day come from DAILY — the same cache preaggs that
-  // back `ccaudit daily`. Preaggs are keyed on (day, model, project)
-  // with cross-session dedup applied at build time, so a session that
-  // spans midnight attributes to both days correctly.
-  //
-  // Filters: project scope maps to a project-name allow-set; date and
-  // model filters replay the dropdown state against each row's day
-  // string / model name.
-  //
-  // Session scope has no per-session dimension in DAILY (preaggs fold
-  // sessions together). For a scope that small the heatmap is a
-  // decoration anyway, so fall back to the session's own `hourly`
-  // rolled up per UTC day with cost distributed proportional to tokens.
-  if (dashScope.kind === 'session') {
-    const one = allSessions.length === 1 ? allSessions[0].s : null;
-    if (one && one.hourly && one.hourly.length) {
-      let sessTok = 0;
-      for (const r of one.hourly) sessTok += r[1] + r[2] + r[3] + r[4];
-      const costPerTok = sessTok > 0 ? (one.cost || 0) / sessTok : 0;
-      for (const r of one.hourly) {
-        const day = new Date(r[0] * 1000).toISOString().slice(0, 10);
-        const dRec = byDay[day] || (byDay[day] = emptyDay());
-        const rowTok = r[1] + r[2] + r[3] + r[4];
-        dRec.input += r[1];
-        dRec.output += r[2];
-        dRec.cache_read += r[3];
-        dRec.cache_create += r[4];
-        dRec.tokens += rowTok;
-        dRec.cost += rowTok * costPerTok;
-        if (dRec.tokens > maxDayTokens) maxDayTokens = dRec.tokens;
-        if (!earliest || day < earliest) earliest = day;
-        if (!latest || day > latest) latest = day;
-        activeDays.add(day);
-      }
-    }
-  } else if (DAILY && DAILY.rows && DAILY.rows.length) {
-    // Allowed project indices into DAILY.p — matches by name against the
-    // same prettified slug used on both sides (see `prettify_project_name`
-    // in source/claude_code.rs).
-    const allowProj = new Set();
-    IDX.forEach((p, pi) => {
-      if (dashScope.kind === 'project' && pi !== dashScope.pi) return;
-      const idx = DAILY.p.indexOf(p.name);
-      if (idx >= 0) allowProj.add(idx);
-    });
-    const noModelFilter = modelFilters.size === 0;
-    for (const row of DAILY.rows) {
-      const [di, pi, mi, inp, out, cr, cw, cost] = row;
-      if (!allowProj.has(pi)) continue;
-      const day = DAILY.d[di];
-      if (dateFrom && day < dateFrom) continue;
-      if (dateTo && day > dateTo) continue;
-      if (!noModelFilter) {
-        const name = mi < 0 ? '' : DAILY.m[mi];
-        if (!modelFilters.has(name)) continue;
-      }
-      const dRec = byDay[day] || (byDay[day] = emptyDay());
-      dRec.input += inp;
-      dRec.output += out;
-      dRec.cache_read += cr;
-      dRec.cache_create += cw;
-      dRec.tokens += inp + out + cr + cw;
-      dRec.cost += cost;
-      if (dRec.tokens > maxDayTokens) maxDayTokens = dRec.tokens;
-      if (!earliest || day < earliest) earliest = day;
-      if (!latest || day > latest) latest = day;
-      activeDays.add(day);
-    }
-  }
-  const nDays = Math.max(1, activeDays.size);
-  for (let h = 0; h < 24; h++) {
-    const b = byHour[h];
-    b.input /= nDays;
-    b.output /= nDays;
-    b.cache_read /= nDays;
-    b.cache_create /= nDays;
-    b._cost /= nDays;
-    b._days = activeDays.size;
-  }
-  byProject.sort((a, b) => b.cost - a.cost);
-  allSessions.sort((a, b) => b.s.cost - a.s.cost);
-  dashAggCache = {
-    ts,
-    tm,
-    tc,
-    ti,
-    to,
-    tcr,
-    tcc,
-    byProject,
-    byModel,
-    byDay,
-    byProjectMap,
-    byHour,
-    byTool,
-    projCount,
-    maxDayTokens,
-    allSessions,
-    earliest,
-    latest,
-  };
-  dashAggKey = k;
-  return dashAggCache;
 }
 
 // --- Dashboard view ---
 function rDash() {
-  // Aggregation is the expensive part of rDash — running it on every
-  // render (sort click, expand-more click, navigation back to dash)
-  // wastes work since none of those actions invalidate the underlying
-  // numbers. Cache keyed on the inputs that actually shape the result.
-  const agg = computeDashAgg();
-  const {
-    ts,
-    tm,
-    tc,
-    ti,
-    to,
-    tcr,
-    tcc,
-    byProject,
-    byModel,
-    byDay,
-    byProjectMap,
-    byHour,
-    byTool,
-    projCount,
-    maxDayTokens,
-    allSessions,
-  } = agg;
+  const inScope = data.sessions.filter(
+    ({ pi, si }) => (cp == null || pi === cp) && (cs == null || si === cs)
+  );
+  const sessions = selected(inScope);
+  const { total, projects, models, days, hours, tools } = rollup(sessions);
+  const card = (value, label, cls = '') =>
+    '<div class="card"><div class="card-val' +
+    cls +
+    '">' +
+    value +
+    '</div><div class="card-lbl">' +
+    label +
+    '</div></div>';
 
   let h = '<div class="dash">';
 
-  // Overview cards
   h += '<h2>overview</h2><div class="cards">';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(ts) +
-    '</div><div class="card-lbl">sessions</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(tm) +
-    '</div><div class="card-lbl">messages</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(projCount) +
-    '</div><div class="card-lbl">projects</div></div>';
-  h +=
-    '<div class="card"><div class="card-val green">' +
-    fc(tc) +
-    '</div><div class="card-lbl">estimated cost</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(ti) +
-    '</div><div class="card-lbl">input tokens</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(to) +
-    '</div><div class="card-lbl">output tokens</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(tcc) +
-    '</div><div class="card-lbl">cache write</div></div>';
-  h +=
-    '<div class="card"><div class="card-val">' +
-    ft(tcr) +
-    '</div><div class="card-lbl">cache read</div></div>';
+  h += card(ft(total.sessions), 'sessions');
+  h += card(ft(total.messages), 'messages');
+  h += card(ft(projects.size), 'projects');
+  h += card(fc(total.cost), 'estimated cost', ' green');
+  h += card(ft(total.input), 'input tokens');
+  h += card(ft(total.output), 'output tokens');
+  h += card(ft(total.cache_create), 'cache write');
+  h += card(ft(total.cache_read), 'cache read');
   h += '</div>';
 
   // Charts: big pie on the left spanning both rows; histogram on top
@@ -2847,7 +1969,8 @@ function rDash() {
   h += '<div class="dash-charts">';
   // Pie chart panel: toggle buttons double as the section label; no
   // redundant "by model" / "by tool" heading.
-  const pieData = pieMode === 'tool' ? byTool : byModel;
+  const slices =
+    pieMode === 'tool' ? [...tools] : [...models].map(([m, t]) => [modelName(m), t.cost]);
   h +=
     '<div class="chart-panel pie-panel"><div class="panel-head"><div class="pie-toggle">' +
     buildModeToggle(
@@ -2859,7 +1982,7 @@ function rDash() {
       'setPieMode'
     ) +
     '</div></div>' +
-    buildPie(pieData, pieMode) +
+    buildPie(slices, pieMode) +
     '</div>';
   h +=
     '<div class="chart-panel hist-panel"><div class="panel-head"><h3>tokens by</h3><div class="hist-toggle">';
@@ -2874,15 +1997,21 @@ function rDash() {
   );
   h += '</div></div>';
   if (histMode === 'hour') {
-    h += buildHist(byHour, 'hour', CATS_TOKENS);
+    // From 06:00, a typical start of day, averaged over the days in use.
+    const bars = hours.map((t, i) => [String(i).padStart(2, '0') + ':00', t]);
+    const active = [...days.values()].filter((t) => t.tokens).length;
+    h += buildHist([...bars.slice(6), ...bars.slice(0, 6)], 'hour', active || 1);
+  } else if (histMode === 'project') {
+    const bars = [...projects].sort((a, b) => b[1].tokens - a[1].tokens).slice(0, 16);
+    h += buildHist(
+      bars.map(([pi, t]) => [data.projects[pi].name, t]),
+      'project'
+    );
   } else {
-    h += buildHist(histMode === 'project' ? byProjectMap : byDay, histMode, CATS_TOKENS);
+    h += buildHist([...days].sort((a, b) => (a[0] < b[0] ? -1 : 1)).slice(-120), 'day');
   }
   h += '</div>';
-  h +=
-    '<div class="chart-panel heat-panel"><h3>activity</h3>' +
-    buildHeatmap(byDay, maxDayTokens) +
-    '</div>';
+  h += '<div class="chart-panel heat-panel"><h3>activity</h3>' + buildHeatmap(days) + '</div>';
   h += '</div>';
 
   // Breakdown tables — rendered through the unified buildTable so they
@@ -2893,175 +2022,63 @@ function rDash() {
 
   // By model. Always shown — even a single-session scope can split
   // into multiple models if the session used more than one.
-  const modelRows = Object.entries(byModel).map(([m, d]) => ({
-    date: d.lastActive,
-    identity: m,
-    sessions: dashScope.kind === 'session' ? null : d.sessions,
-    messages: d.msgs,
-    tokens: d.tokens,
-    cost: d.cost,
-    duration: d.duration,
-    breakdown: {
-      input: d.input,
-      output: d.output,
-      cache_read: d.cache_read,
-      cache_create: d.cache_create,
-    },
-    costBreakdown: {
-      input: d.cost_input,
-      output: d.cost_output,
-      cache_read: d.cost_cache_read,
-      cache_create: d.cost_cache_create,
-    },
-    dataModel: m,
+  const modelRows = [...models].map(([m, t]) => ({
+    ...t,
+    date: t.last,
+    identity: modelName(m),
+    sessions: cs != null ? null : t.sessions,
+    messages: null,
+    duration: null,
+    dataModel: modelName(m),
   }));
-  h += '<h2>by model</h2>' + buildTable('dashByModel', 'Models', modelRows, dashLimit.dashByModel);
+  h += '<h2>by model</h2>' + buildTable('dashByModel', 'Models', modelRows);
 
   // By session — only meaningful when more than one session can show
   // up. Hidden under session scope.
-  if (dashScope.kind !== 'session') {
-    const sessionRows = allSessions.map(({ s, p, pi, si }) => {
-      const nm = dn(s);
-      const tp = tokenParts(s);
-      return {
-        date: s.started_at,
-        identity: p + ' / ' + nm,
-        identityHtml:
-          '<span class="dim">' +
-          esc(p) +
-          '</span> / ' +
-          esc(nm.length > 60 ? nm.slice(0, 57) + '...' : nm),
-        sessions: null,
-        messages: s.msg_count,
-        tokens: tp.sum,
-        cost: s.cost || 0,
-        duration: durMs(s),
-        breakdown: tp,
-        costBreakdown: costParts(s),
-        click: 'oSR(' + pi + ',' + si + ')',
-      };
-    });
-    h +=
-      '<h2>by session</h2>' +
-      buildTable('dashBySession', 'Sessions', sessionRows, dashLimit.dashBySession);
+  if (cs == null) {
+    const sessionRows = sessions.map((ref) => sessionRow(ref, true));
+    h += '<h2>by session</h2>' + buildTable('dashBySession', 'Sessions', sessionRows);
   }
 
   // By project — only meaningful at universal scope. Hidden under
   // project or session scope (both reduce to a single row).
-  if (dashScope.kind === 'all') {
-    const projectRows = byProject.map((p) => ({
-      date: p.lastActive,
-      identity: p.name,
-      sessions: p.sessions,
-      messages: p.msgs,
-      tokens: p.tokens,
-      cost: p.cost,
-      duration: p.duration,
-      breakdown: {
-        input: p.input,
-        output: p.output,
-        cache_read: p.cache_read,
-        cache_create: p.cache_create,
-      },
-      costBreakdown: {
-        input: p.cost_input,
-        output: p.cost_output,
-        cache_read: p.cost_cache_read,
-        cache_create: p.cost_cache_create,
-      },
-      click: 'oP(' + p.pi + ')',
-    }));
-    h +=
-      '<h2>by project</h2>' +
-      buildTable('dashByProject', 'Projects', projectRows, dashLimit.dashByProject);
+  if (cp == null) {
+    const projectRows = [...projects].map(projectRow);
+    h += '<h2>by project</h2>' + buildTable('dashByProject', 'Projects', projectRows);
   }
 
   h += '</div>';
   M.innerHTML = h;
-  // Warm the session cache for the rows the user is most likely to
-  // click next — the top-cost sessions AND the hovered-first few in
-  // the by-project table. Fire-and-forget; failures don't matter.
-  prefetchSessions(allSessions.slice(0, 8));
 }
 
-// Kick off background fetches for session JSON files so clicking the
-// row later resolves from cache instantly. Uses an in-flight set to
-// de-dupe requests across rDash re-renders.
-const prefetchInFlight = new Set();
-function prefetchSessions(rows) {
-  for (const r of rows) {
-    const s = IDX[r.pi] && IDX[r.pi].sessions[r.si];
-    if (!s) continue;
-    const file = s.file;
-    if (cache[file] || prefetchInFlight.has(file)) continue;
-    prefetchInFlight.add(file);
-    fetch(dataPath('/s/' + file))
-      .then((res) => res.json())
-      .then((m) => {
-        cache[file] = m;
-      })
-      .catch(() => {})
-      .finally(() => {
-        prefetchInFlight.delete(file);
-      });
-  }
-}
-
-function buildHeatmap(byDay, maxTokens) {
-  // Grid is anchored to UTC midnights: byDay keys are UTC day strings
-  // (DAILY rows / started_at prefixes), so the cell keys must be UTC
-  // too — local midnight would shift every key by a day for UTC+
-  // viewers and silently drop the current UTC day's activity.
+// The last 53 weeks, one column each, ending with the current one.
+function buildHeatmap(days) {
   const today = new Date();
-  const dayMs = 86400000;
-  const end = new Date(today);
-  end.setUTCHours(0, 0, 0, 0);
-  const startOff = end.getUTCDay();
-  const start = new Date(end.getTime() - (52 * 7 + startOff) * dayMs);
-
-  // Fall back to scanning byDay if caller didn't pre-compute the max.
-  if (maxTokens == null) {
-    maxTokens = 0;
-    for (const k in byDay) {
-      if (byDay[k].tokens > maxTokens) maxTokens = byDay[k].tokens;
-    }
-  }
+  const maxTokens = Math.max(...[...days.values()].map((t) => t.tokens));
+  // By calendar, not by adding 24 hours: clock changes make those differ.
+  const dayAt = (i) =>
+    localDay(
+      new Date(today.getFullYear(), today.getMonth(), today.getDate() - today.getDay() - 52 * 7 + i)
+    );
 
   let h =
     '<div class="heatmap-wrap"><div class="heatmap" role="group" aria-label="daily activity — arrows move, enter filters to that day">';
-  // Pre-build YYYY-MM-DD strings for the 53*7 cells in one UTC pass.
-  // toISOString() is expensive; compute it once per cell up-front.
-  const keys = new Array(53 * 7);
-  const cur = new Date(start);
-  for (let i = 0; i < keys.length; i++) {
-    keys[i] = cur.toISOString().slice(0, 10);
-    cur.setTime(cur.getTime() + dayMs);
-  }
-  let idx = 0;
 
   for (let w = 0; w < 53; w++) {
     h += '<div class="heatmap-col">';
     for (let d = 0; d < 7; d++) {
-      const key = keys[idx++];
-      const data = byDay[key];
+      const key = dayAt(w * 7 + d);
+      const t = days.get(key);
       let lvl = '';
-      if (data) {
-        const ratio = maxTokens > 0 ? data.tokens / maxTokens : 0;
+      if (t) {
+        const ratio = maxTokens > 0 ? t.tokens / maxTokens : 0;
         if (ratio > 0.75) lvl = ' l4';
         else if (ratio > 0.4) lvl = ' l3';
         else if (ratio > 0.15) lvl = ' l2';
         else lvl = ' l1';
       }
-      const tip = data
-        ? key +
-          '|' +
-          ft(data.tokens) +
-          ' tok|' +
-          ft(data.msgs) +
-          ' msgs|' +
-          data.sessions +
-          ' sessions|' +
-          fc(data.cost)
+      const tip = t
+        ? key + '|' + ft(t.tokens) + ' tok|' + t.sessions + ' sessions|' + fc(t.cost)
         : key + '|no activity';
       // Only active days rove; 371 mostly-empty stops is not navigation.
       h +=
@@ -3072,9 +2089,9 @@ function buildHeatmap(byDay, maxTokens) {
         '" data-day="' +
         key +
         '"' +
-        (data
+        (t
           ? ' role="button" tabindex="-1" aria-label="' +
-            esc(key + ', ' + ft(data.tokens) + ' tokens, ' + data.sessions + ' sessions') +
+            esc(key + ', ' + ft(t.tokens) + ' tokens, ' + t.sessions + ' sessions') +
             '"'
           : ' aria-hidden="true"') +
         '></div>';
@@ -3116,18 +2133,15 @@ const CATS_TOKENS = [
   { key: 'cache_read', color: 'var(--accent)', label: 'cache-r' },
 ];
 
-// (Hour aggregation is now folded into rDash's single-pass loop so
-// dashboards don't walk IDX.sessions twice.)
-
 // Pie/donut with mode-aware slice sizing.
-//   mode='model' — data is {model: {cost, tokens, ...}}, slices sized by cost
-//   mode='tool'  — data is {tool_name: count}, slices sized by count
+//   mode='model' — slices are [model, cost]
+//   mode='tool'  — slices are [tool_name, number of calls]
 // Legend column widths stay fixed (grid) so the pct/value align across
 // rows regardless of label length.
-function buildPie(data, mode) {
+function buildPie(slices, mode) {
   const isTool = mode === 'tool';
-  const entries = Object.entries(data)
-    .map(([k, v]) => ({ k, value: isTool ? v : v.cost || 0, extra: v }))
+  const entries = slices
+    .map(([k, value]) => ({ k, value }))
     .filter((e) => e.value > 0)
     .sort((a, b) => b.value - a.value);
   const total = entries.reduce((a, e) => a + e.value, 0);
@@ -3256,36 +2270,14 @@ function fmtY(n) {
 //
 // y-axis: one label per decade between 1K and niceMax (thinned to ~5).
 // x-axis: rotated MM-DD every ~12th group (+ last).
-function buildHist(data, mode, cats) {
-  const entries = Object.entries(data);
-  if (!entries.length) return emptyState('no data');
-  // Day: chronological, cap last 120. Project: total-token desc, top
-  // 30. Time: numeric hour 0..23 sort.
-  if (mode === 'project') {
-    entries.sort((a, b) => {
-      const sum = (o) => cats.reduce((a, c) => a + (o[c.key] || 0), 0);
-      return sum(b[1]) - sum(a[1]);
-    });
-  } else if (mode === 'hour') {
-    // Rotate so the day starts at 06:00 (typical wake/work time).
-    // Hours < 6 wrap to the end.
-    const rot = (h) => (h - 6 + 24) % 24;
-    entries.sort((a, b) => rot(Number(a[0])) - rot(Number(b[0])));
-  } else {
-    entries.sort((a, b) => (a[0] < b[0] ? -1 : 1));
-  }
-  const show =
-    mode === 'project'
-      ? entries.slice(0, 16)
-      : mode === 'day' && entries.length > 120
-        ? entries.slice(-120)
-        : entries;
+//
+// `show` is [label, tally] pairs in display order; each figure is divided
+// by `per`.
+function buildHist(show, mode, per = 1) {
+  if (!show.length) return emptyState('no data');
+  const cats = CATS_TOKENS;
   const labelFor =
-    mode === 'day'
-      ? (k) => k.slice(5)
-      : mode === 'hour'
-        ? (k) => String(k).padStart(2, '0') + ':00'
-        : (k) => (k.length > 18 ? k.slice(0, 17) + '…' : k);
+    mode === 'day' ? (k) => k.slice(5) : (k) => (k.length > 18 ? k.slice(0, 17) + '…' : k);
 
   const PAD_L = 52,
     PAD_R = 10,
@@ -3311,7 +2303,7 @@ function buildHist(data, mode, cats) {
   show.forEach((e) => {
     const v = e[1];
     cats.forEach((c) => {
-      const h = v[c.key] || 0;
+      const h = v[c.key] / per;
       if (h > maxSeg) maxSeg = h;
     });
   });
@@ -3406,7 +2398,7 @@ function buildHist(data, mode, cats) {
       v = entry[1];
     const gx = PAD_L + i * (groupW + dayGap);
     cats.forEach((cat, j) => {
-      const h = v[cat.key] || 0;
+      const h = v[cat.key] / per;
       const bh = barPx(h);
       if (bh <= 0) return;
       const bx = gx + j * (subW + subGap);
@@ -3444,24 +2436,17 @@ function buildHist(data, mode, cats) {
         '</text>';
     }
 
-    // Tooltip: one line per category, plus total + (cost if available).
-    const hdr = mode === 'hour' ? String(k).padStart(2, '0') + ':00' : k;
-    let total = 0;
-    const catLines = cats.map((c) => {
-      const h = v[c.key] || 0;
-      total += h;
-      return c.label + ': ' + ft(Math.round(h));
-    });
-    let tip = hdr + '|' + catLines.join('|') + '|total: ' + ft(Math.round(total));
-    if (v.cost != null) tip += '|cost: ' + fc(v.cost);
-    else if (v._cost != null) tip += '|cost: ' + fc(v._cost);
+    // Tooltip: one line per category, then the total and its cost.
+    const total = ft(Math.round(v.tokens / per));
+    const catLines = cats.map((c) => c.label + ': ' + ft(Math.round(v[c.key] / per)));
+    const tip = [k, ...catLines, 'total: ' + total, 'cost: ' + fc(v.cost / per)].join('|');
     // Only day bars are click-to-filter, so only they are focusable.
     const clickAttr =
       mode === 'day'
         ? ' data-day="' +
           k +
           '" role="button" tabindex="-1" aria-label="' +
-          esc(k + ', ' + ft(Math.round(total)) + ' tokens') +
+          esc(k + ', ' + total + ' tokens') +
           '"'
         : '';
     svg +=
@@ -3491,8 +2476,7 @@ function buildHist(data, mode, cats) {
     })
     .join('');
   const scalePart = histLog ? 'log₁₀ · ≥1K' : 'linear';
-  // Hour mode buckets by UTC (matches the day/heatmap keys) — say so.
-  const prefix = mode === 'hour' ? 'avg/day · UTC · ' : '';
+  const prefix = mode === 'hour' ? 'avg/day · ' : '';
   const toggle =
     '<button class="pbtn hist-log-toggle" onclick="toggleHistLog()" title="toggle log/linear scale (L)">' +
     prefix +
@@ -3548,7 +2532,7 @@ document.addEventListener('mouseout', (e) => {
 });
 
 // Single delegated click handler:
-//   1. Resume button → copy `claude -r <id>` to the clipboard.
+//   1. Resume button → copy its command to the clipboard.
 //   2. Dropdown button → toggle its menu (close any others).
 //   3. Dropdown item → select, update label, dispatch by data-drop id.
 //   4. Elsewhere → close any open menus.
@@ -3579,6 +2563,7 @@ document.addEventListener('click', (e) => {
       ss.col = col;
       ss.desc = col !== 'date';
     }
+    M.scrollTop = 0;
     render();
     e.stopPropagation();
     return;
@@ -3605,36 +2590,13 @@ document.addEventListener('click', (e) => {
     return;
   }
 
-  // "More" expander chips at the bottom of paginated dashboard tables.
-  // Two flavors: data-expand bumps the cap by 12, data-expand-all
-  // jumps straight to Infinity (show everything).
-  const moreAll = e.target.closest('[data-expand-all]');
-  if (moreAll) {
-    const v = moreAll.dataset.expandAll;
-    if (v && dashLimit[v] != null) {
-      dashLimit[v] = Infinity;
-      render();
-    }
-    e.stopPropagation();
-    return;
-  }
-  const collapseChip = e.target.closest('[data-collapse]');
-  if (collapseChip) {
-    const v = collapseChip.dataset.collapse;
-    if (v && DASH_LIMIT_DEFAULTS[v] != null) {
-      dashLimit[v] = DASH_LIMIT_DEFAULTS[v];
-      render();
-    }
-    e.stopPropagation();
-    return;
-  }
-  const moreOne = e.target.closest('[data-expand]');
-  if (moreOne) {
-    const v = moreOne.dataset.expand;
-    if (v && dashLimit[v] != null) {
-      dashLimit[v] += 12;
-      render();
-    }
+  // Expander chips at the bottom of a table with more rows than its limit.
+  const chip = e.target.closest('[data-rows]');
+  if (chip) {
+    const { rows, view: v } = chip.dataset;
+    if (rows === 'more') rowLimit[v] += ROW_LIMITS[v];
+    else rowLimit[v] = rows === 'all' ? Infinity : ROW_LIMITS[v];
+    render();
     e.stopPropagation();
     return;
   }
@@ -3686,5 +2648,3 @@ document.addEventListener('click', (e) => {
     return;
   }
 });
-
-render();

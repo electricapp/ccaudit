@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 /// Bump when the walk changes what it records (or `MAX_SCAN_DEPTH`
 /// changes), so a snapshot from another version is ignored.
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// A directory modified this recently is listed again next run rather
 /// than trusted: on a filesystem with coarse timestamps (1 s on HFS+,
@@ -42,7 +42,8 @@ struct Snapshot {
 /// in readdir order — and the mtime it was taken at.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 struct DirSnap {
-    /// `(secs, nanos)`, or `None` when it was too recent to trust.
+    /// `(secs, nanos)`, or `None` when the listing can't be trusted: the
+    /// directory had only just changed, or couldn't be read in full.
     mtime: Option<(i64, i64)>,
     entries: Vec<Entry>,
 }
@@ -112,7 +113,7 @@ pub(super) fn scan_with_snapshot(
             .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX)),
         listed: false,
     };
-    let snap = walk.dir(&[], depth_left, cached);
+    let snap = Some(walk.dir(&[], depth_left, cached));
     let listed = walk.listed;
     // SAFETY: `rootfd` is ours and no longer used.
     #[allow(unsafe_code)]
@@ -127,19 +128,11 @@ pub(super) fn scan_with_snapshot(
         // usually lists the same; skip rewriting an identical snapshot.
         if let Ok(bytes) = postcard::to_allocvec(&snap) {
             if old_bytes.as_deref() != Some(&bytes[..]) {
-                save(p, &bytes);
+                let _ = crate::fsutil::replace_file(p, &bytes);
             }
         }
     }
     listed
-}
-
-fn save(path: &Path, bytes: &[u8]) {
-    // Per-process tmp + rename: a concurrent run never reads a torn file.
-    let tmp = path.with_extension(format!("bin.tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
 }
 
 struct Walk<'a> {
@@ -153,19 +146,28 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// Walk the directory at `rel` (relative to the root; empty for the
-    /// root), reusing `cached` if its mtime still matches. `None` if it
-    /// can't be stat'ed as a directory.
-    fn dir(&mut self, rel: &[u8], depth_left: usize, cached: Option<DirSnap>) -> Option<DirSnap> {
-        if depth_left == 0 {
-            return None;
-        }
+    /// root), reusing `cached` if its mtime still matches.
+    ///
+    /// One that can't be read is recorded as such, not left out: leaving
+    /// it out of its parent's listing would hide it for as long as the
+    /// parent doesn't change, long after the error is gone.
+    fn dir(&mut self, rel: &[u8], depth_left: usize, cached: Option<DirSnap>) -> DirSnap {
+        self.try_dir(rel, depth_left, cached).unwrap_or(DirSnap {
+            mtime: None,
+            entries: Vec::new(),
+        })
+    }
+
+    fn try_dir(
+        &mut self,
+        rel: &[u8],
+        depth_left: usize,
+        cached: Option<DirSnap>,
+    ) -> Option<DirSnap> {
         // Stat before listing: an entry added in between leaves the
         // recorded mtime older than the directory's, so the next run
         // lists it again rather than missing the entry.
         let st = self.stat_rel(rel)?;
-        if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
-            return None;
-        }
         // `c_long`: i64 on the 64-bit targets ccaudit ships, i32 elsewhere.
         #[allow(clippy::useless_conversion)]
         let mtime = (st.st_mtime, i64::from(st.st_mtime_nsec));
@@ -186,9 +188,8 @@ impl Walk<'_> {
                     entries.push(Entry::Jsonl(name));
                 }
                 Entry::Dir(name, sub) => {
-                    if let Some(s) = self.dir(&join(rel, &name), depth_left - 1, Some(sub)) {
-                        entries.push(Entry::Dir(name, s));
-                    }
+                    let snap = self.dir(&join(rel, &name), depth_left - 1, Some(sub));
+                    entries.push(Entry::Dir(name, snap));
                 }
             }
         }
@@ -240,12 +241,14 @@ impl Walk<'_> {
             return None;
         }
         let mut entries = Vec::new();
-        loop {
+        let complete = loop {
+            // Null means the end or an error; only errno tells them apart.
+            clear_errno();
             // SAFETY: `dirp` is a live stream; the entry stays valid until
             // the next `readdir` / `closedir`, and is copied out before.
             let ent = unsafe { libc::readdir(dirp) };
             if ent.is_null() {
-                break;
+                break std::io::Error::last_os_error().raw_os_error() == Some(0);
             }
             // SAFETY: non-null `readdir` result; `d_name` is NUL-terminated.
             let (d_type, name) = unsafe { ((*ent).d_type, CStr::from_ptr((*ent).d_name.as_ptr())) };
@@ -271,9 +274,8 @@ impl Walk<'_> {
                 if depth_left > 1 {
                     let name = bytes.to_vec();
                     let sub = sub_cache.remove(&name);
-                    if let Some(s) = self.dir(&join(rel, &name), depth_left - 1, sub) {
-                        entries.push(Entry::Dir(name, s));
-                    }
+                    let snap = self.dir(&join(rel, &name), depth_left - 1, sub);
+                    entries.push(Entry::Dir(name, snap));
                 }
                 continue;
             }
@@ -283,12 +285,12 @@ impl Walk<'_> {
             let st = lstat_at(fd, name);
             self.push(rel, bytes, st);
             entries.push(Entry::Jsonl(bytes.to_vec()));
-        }
+        };
         // SAFETY: `dirp` is live and not used after this; closes `fd` too.
         let _ = unsafe { libc::closedir(dirp) };
         let age = self.now_ns - (i128::from(mtime.0) * 1_000_000_000 + i128::from(mtime.1));
         Some(DirSnap {
-            mtime: (age >= TRUST_AFTER_NS).then_some(mtime),
+            mtime: (complete && age >= TRUST_AFTER_NS).then_some(mtime),
             entries,
         })
     }
@@ -324,6 +326,19 @@ fn is_jsonl(name: &[u8]) -> bool {
         .extension()
         .and_then(|x| x.to_str())
         == Some("jsonl")
+}
+
+#[allow(unsafe_code)]
+fn clear_errno() {
+    // SAFETY: both return this thread's errno, always valid to write.
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
 }
 
 fn join(rel: &[u8], name: &[u8]) -> Vec<u8> {

@@ -1,24 +1,23 @@
-// LiteLLM pricing integration.
+// Model prices from LiteLLM.
 //
-// Lookup order at `price()` time: the user's `prices.json` cache, then
-// the baked-in table. A model in neither is billed at $0 — never guessed
-// from a family name — and, unless `--offline` / `statusline`, the next
-// cache build fetches LiteLLM, writes `prices.json`, and rebuilds so a
-// newly shipped model picks up a real rate without `refresh-prices`.
+// `prices.json` is the user's copy, consulted before the table baked into
+// the binary. A model in neither is unpriced, never guessed from its
+// family; unless the run is offline, that fetches a new copy.
 //
-// Preaggs freeze costs at build time, so any write to `prices.json`
-// (explicit `refresh-prices` or the auto-fetch) deletes every provider
-// usage cache (claude-code.db, codex.db).
+// Each usage cache records the [`fingerprint`] of the tables it was priced
+// from and re-prices itself when they change, so nothing here has to
+// invalidate it.
 
-use super::{Pricing, SourceKind};
+use crate::usage::Pricing;
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 const LITELLM_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -48,6 +47,7 @@ struct LiteLLMEntry {
 
 // ── In-memory lookup ──
 
+#[derive(Default)]
 pub struct PricesLookup {
     // Keyed by the raw LiteLLM model name. Provider impls decide how to
     // match (exact / prefix / substring).
@@ -152,40 +152,54 @@ const fn is_name_separator(b: u8) -> bool {
     matches!(b, b'-' | b'/' | b'.' | b'_' | b':')
 }
 
-#[derive(Clone, Copy)]
-enum LoadState {
-    Unloaded,
-    Missing,
-    Ready(&'static PricesLookup),
+/// This process's view of `prices.json`: every cache a run loads is
+/// priced from one version of it. Cleared after a fetch.
+#[derive(Default)]
+struct Loaded {
+    fingerprint: Option<u64>,
+    table: Option<&'static PricesLookup>,
 }
 
-// Lazy load, resettable after an in-process refresh so auto-fetch can
-// reprice the same run. `Box::leak` keeps the `get()` signature a
-// `&'static` — at most one extra table per process (the stale copy
-// from before the fetch).
-static LOADED: Mutex<LoadState> = Mutex::new(LoadState::Unloaded);
+static LOADED: Mutex<Loaded> = Mutex::new(Loaded {
+    fingerprint: None,
+    table: None,
+});
 
-pub fn get() -> Option<&'static PricesLookup> {
-    let mut slot = LOADED
+fn loaded() -> std::sync::MutexGuard<'static, Loaded> {
+    LOADED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if matches!(*slot, LoadState::Unloaded) {
-        *slot = match load() {
-            Some(lk) => LoadState::Ready(Box::leak(Box::new(lk))),
-            None => LoadState::Missing,
-        };
-    }
-    match *slot {
-        LoadState::Ready(p) => Some(p),
-        LoadState::Missing | LoadState::Unloaded => None,
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn invalidate() {
-    let mut slot = LOADED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = LoadState::Unloaded;
+/// The user's table, parsed on first use; empty when there is none.
+pub fn get() -> &'static PricesLookup {
+    // Taken before the file is read: if it is replaced in between, the
+    // caches built now carry the older fingerprint and are re-priced.
+    let _ = fingerprint();
+    // Leaked for a `&'static`: at most one table per fetch.
+    loaded()
+        .table
+        .get_or_insert_with(|| Box::leak(Box::new(load().unwrap_or_default())))
+}
+
+/// Identifies what prices come from: `prices.json` as it stood when this
+/// run first looked, the baked-in table, and the build that reads them.
+pub fn fingerprint() -> u64 {
+    *loaded().fingerprint.get_or_insert_with(|| {
+        let file = cache_path().and_then(|p| std::fs::metadata(p).ok());
+        let modified = file.as_ref().and_then(|m| {
+            m.modified()
+                .ok()?
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+        });
+        let build = concat!(env!("CARGO_PKG_VERSION"), env!("CCAUDIT_GIT_SHA"));
+        let mut key = format!("{build} {modified:?} {:?}", file.map(|m| m.len()));
+        for (model, p) in super::price_table::BUILTIN {
+            let _ = write!(key, "{model}{p:?}");
+        }
+        super::fnv1a(key.as_bytes())
+    })
 }
 
 /// Exact-match probe into the generated table: the raw model name, then
@@ -217,44 +231,49 @@ pub(crate) fn strip_date_suffix(name: &str) -> &str {
     }
 }
 
-// ── Auto-fetch on unknown models ──
+// ── Fetching prices for unpriced models ──
 
-static AUTO_REFRESH: AtomicBool = AtomicBool::new(false);
-static AUTO_REFRESH_QUIET: AtomicBool = AtomicBool::new(false);
-static AUTO_REFRESH_TRIED: AtomicBool = AtomicBool::new(false);
+static AUTO_FETCH: AtomicBool = AtomicBool::new(false);
+static AUTO_FETCH_QUIET: AtomicBool = AtomicBool::new(false);
 
-/// Turn on the "unknown model → hit `LiteLLM` → rebuild usage cache" path.
-/// `statusline` and `--offline` leave this off so a prompt poll never
-/// waits on the network.
-pub fn set_auto_refresh(on: bool, quiet: bool) {
-    AUTO_REFRESH.store(on, Ordering::SeqCst);
-    AUTO_REFRESH_QUIET.store(quiet, Ordering::SeqCst);
+/// Let [`fetch_missing`] use the network. Off for `--offline` and for
+/// `statusline`, which a prompt waits on.
+pub fn set_auto_fetch(on: bool, quiet: bool) {
+    AUTO_FETCH.store(on, Ordering::Relaxed);
+    AUTO_FETCH_QUIET.store(quiet, Ordering::Relaxed);
 }
 
-/// If this run priced any model at zero for lack of a table entry, fetch
-/// `LiteLLM` once, reload the lookup, and delete usage DBs. Returns true
-/// when the caller should rebuild the usage cache.
+/// Fetch `LiteLLM`'s current prices because the tables lack `models`.
+/// Returns whether there is a new `prices.json`.
+///
+/// The names asked about are written down first, and asked about again
+/// only a day later: a model `LiteLLM` doesn't list would otherwise cost
+/// every run a download.
 #[allow(clippy::print_stderr)]
-pub fn refresh_unpriced_if_needed() -> bool {
-    if !AUTO_REFRESH.load(Ordering::SeqCst) {
+pub fn fetch_missing(models: &BTreeSet<&str>) -> bool {
+    const RETRY_AFTER: Duration = Duration::from_hours(24);
+    if models.is_empty() || !AUTO_FETCH.load(Ordering::Relaxed) {
         return false;
     }
-    if !super::has_unpriced_models() {
+    let Some(asked) = cache_path().map(|p| p.with_file_name("prices.asked")) else {
+        return false;
+    };
+    let recent = std::fs::metadata(&asked)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < RETRY_AFTER));
+    let before = std::fs::read_to_string(&asked).unwrap_or_default();
+    if recent && models.iter().all(|m| before.lines().any(|l| l == *m)) {
         return false;
     }
-    if AUTO_REFRESH_TRIED.swap(true, Ordering::SeqCst) {
-        return false;
-    }
-    let quiet = AUTO_REFRESH_QUIET.load(Ordering::SeqCst);
+    let names: Vec<&str> = models.iter().copied().collect();
+    let _ = crate::fsutil::replace_file(&asked, names.join("\n").as_bytes());
+
+    let quiet = AUTO_FETCH_QUIET.load(Ordering::Relaxed);
     if !quiet {
         eprintln!("note: unknown model — fetching current rates from LiteLLM…");
     }
     match refresh() {
-        Ok(_) => {
-            invalidate();
-            super::clear_model_resolutions();
-            true
-        }
+        Ok(_) => true,
         Err(e) => {
             if !quiet {
                 eprintln!("warning: could not refresh prices ({e}); unpriced models stay at $0.");
@@ -368,43 +387,24 @@ pub struct RefreshResult {
     pub model_count: usize,
     pub bytes_written: usize,
     pub cache_path: PathBuf,
-    pub invalidated_usage_db: bool,
 }
 
 pub fn refresh() -> Result<RefreshResult, String> {
     let out_path = cache_path().ok_or("HOME not set")?;
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-
     let body = http_get(LITELLM_URL)?;
 
     // Sanity-validate before overwriting the cache file.
     let parsed = parse(body.as_bytes())?;
     let model_count = parsed.entries.len();
 
-    let tmp = out_path.with_extension("json.tmp");
-    std::fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &out_path).map_err(|e| format!("rename {}: {e}", out_path.display()))?;
-
-    // prices.json is shared across providers, so invalidate EVERY provider
-    // usage cache — not just one — otherwise the providers we didn't
-    // rebuild keep reporting costs computed at their last build time.
-    let mut invalidated = false;
-    for kind in [SourceKind::ClaudeCode, SourceKind::Codex] {
-        if let Some(p) = super::pick(kind).cache_path() {
-            if std::fs::remove_file(&p).is_ok() {
-                invalidated = true;
-            }
-        }
-    }
-    invalidate();
+    crate::fsutil::replace_file(&out_path, body.as_bytes())
+        .map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    *loaded() = Loaded::default();
 
     Ok(RefreshResult {
         model_count,
         bytes_written: body.len(),
         cache_path: out_path,
-        invalidated_usage_db: invalidated,
     })
 }
 
@@ -484,7 +484,7 @@ const HEADER: &str = concat!(
     "//\n",
     "// Sorted by key — `prices::builtin_price` binary-searches it.\n",
     "\n",
-    "use super::Pricing;\n",
+    "use crate::usage::Pricing;\n",
     "\n",
 );
 

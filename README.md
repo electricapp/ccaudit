@@ -61,10 +61,10 @@ Same input (`~/.claude/projects/`), same logical question ("daily token totals")
 ```
 ccaudit daily — warm cache (~5 ms)
 ─────────────────────────────────────────────
-  mmap claude-code.db / codex.db  (2 MB binary, already bucketed by day × model)
+  mmap claude-code.db / codex.db  (usage already summed per session × model × quarter hour)
        │
        ▼
-  sum PreAgg cells
+  sum usage rows
        │
        ▼
   print table
@@ -163,8 +163,8 @@ ccaudit keeps two purpose-built caches under `~/.claude/ccaudit-cache/`. CLI rep
 
 ```
 ~/.claude/ccaudit-cache/
-├── claude-code.db           ◄── aggregation cache (CLI reports)
-│                                bucketed by (day × model × project),
+├── claude-code.db           ◄── usage cache: one row per session ×
+│                                model × quarter hour, already deduped;
 │                                mmap'd, zero deserialization on read
 │
 ├── codex.db                 ◄── same shape, per --source provider
@@ -181,11 +181,11 @@ ccaudit keeps two purpose-built caches under `~/.claude/ccaudit-cache/`. CLI rep
                                  postcard-encoded, one chunk per append
 ```
 
-**CLI** (`daily` / `monthly` / `session` / `blocks` / `statusline`) reads only `<source>.db` — no per-message data needed for token totals.
+**CLI** (`daily` / `monthly` / `session` / `blocks` / `statusline`) reads only `<source>.db` — no per-message data needed for token totals. A quarter hour falls inside one day and one billing block of every timezone, so the same rows answer every report in every `--timezone`, and the TUI and web app add up the same ones.
 
-**TUI** (`ccaudit tui`) reads the per-session headers at startup. `load_all_projects()` walks every JSONL; for each file it stat's `mtime + size`, and when those match the `.meta` it takes the header from there. A log that only grew (a live session) is extended: just the appended lines are parsed, their messages added to `.msgs` as one more chunk, and the header updated. Anything else is reparsed whole. Messages load from `.msgs` when a session is opened. Once everything is in memory, navigation, search, dashboard, scope filters — all in-memory, zero IO. Pressing `c` exec's `claude -r <id>` against the current session.
+**TUI** (`ccaudit tui`) reads the per-session headers at startup. For each JSONL it stat's `mtime + size`, and when those match the `.meta` it takes the header from there. A log that only grew (a live session) is extended: just the appended lines are parsed, their messages added to `.msgs` as one more chunk, and the header updated. Anything else is reparsed whole. Messages load from `.msgs` when a session is opened. Once everything is in memory, navigation, search, dashboard, scope filters — all in-memory, zero IO. Pressing `c` exec's `claude -r <id>` (or `codex resume <id>`) against the current session.
 
-Both caches catch up incrementally, so a run after a few new turns parses only those turns. A run that must parse a lot from scratch (the first one, or after a cache format change) says so on stderr — `indexing 490 session logs (8.6 GB)…` — and `CCAUDIT_PROF=1` prints why the aggregation cache rebuilt and which logs it parsed whole.
+Both caches catch up incrementally, so a run after a few new turns parses only those turns. A run that must parse a lot from scratch (the first one, or after a cache format change) says so on stderr — `indexing 490 session logs (8.6 GB)…` — and `CCAUDIT_PROF=1` prints why the usage cache rebuilt and which logs it parsed whole. While a session is live, a small append is counted on every run but only written to the `.db` once it adds up or the session goes quiet, so a polled status bar doesn't rewrite the history for each turn.
 
 **Web** (`ccaudit web`) reuses the same per-session cache for the parse step, then materializes the browser-side cache as static files under `~/.claude/ccaudit-web/`:
 
@@ -200,10 +200,9 @@ Both caches catch up incrementally, so a run after a few new turns parses only t
 └── <source-id>/                          ◄── one directory per provider
     ├── index.json                        ◄── one fetch:
     │                                          project + session metadata,
-    │                                          hourly histograms, tool counts,
-    │                                          + a daily rollup pulled straight
-    │                                            from <source>.db so the heatmap
-    │                                            can't drift from the CLI
+    │                                          tool counts, and the usage rows
+    │                                          of <source>.db, which every
+    │                                          panel sums under the filters set
     ├── search.json                       ◄── word → session posting list
     ├── .stamp / .derived                 ◄── incremental generate cache
     └── s/
@@ -214,7 +213,7 @@ Both caches catch up incrementally, so a run after a few new turns parses only t
 
 The browser reads `sources.json`, then fetches that provider's `index.json` once and renders the dashboard / table from it. Opening a session is one HTTP GET for `<path-hash>.json`; repeat opens hit the browser's HTTP cache. The bundled HTTP server is a 10-line static file handler, no API.
 
-A subsequent `ccaudit web` with no log (or price) changes is a no-op past the header load: `.stamp` matches, the 100s-of-MB `s/` tree is left alone, and the server starts. When a session *has* changed, only that session's JSON is rewritten; search words / hourly histograms / tool counts for the rest are reused from `.derived`.
+A subsequent `ccaudit web` with no log (or price) changes is a no-op past the header load: `.stamp` matches, the 100s-of-MB `s/` tree is left alone, and the server starts. When a session *has* changed, only that session's JSON is rewritten; search words and tool counts for the rest are reused from `.derived`.
 
 Every provider with logs on the machine is generated into the bundle, so the header's source dropdown switches between them client-side — no regeneration, and `--no-serve` exports stay self-contained. `--source` picks which provider the bundle opens on, and which one `reset` returns to.
 
@@ -266,22 +265,22 @@ Report subcommands accept `--json` (structured) or `--plain` (tab-separated) for
 ## Features
 
 - **Daily / weekly / monthly / session / blocks** reports, plus a compact `statusline` for shell prompts
-- **TUI browser** — keyboard-driven navigation, fuzzy search, message viewer, dashboard (`d`), resume (`c`)
+- **TUI browser** — keyboard-driven navigation, title search, message viewer, dashboard (`d`), resume (`c`)
 - **Web dashboard** — tables with sortable columns, pie/histogram/heatmap charts, full message viewer, URL routing (`/p/{slug}/s/{uuid}`)
 - **Scope-aware**: press `d` from any view and the dashboard reflects just that project or session
 - **Per-token-type cost breakdown** on hover
-- **Accurate pricing** — ships with a LiteLLM-generated rate table. A model missing from that table and from `~/.claude/ccaudit-cache/prices.json` fetches LiteLLM, writes the cache, and rebuilds costs (`ccaudit refresh-prices` does the same on demand; `--offline` skips the network). Cache writes are billed per TTL: the 5-minute tier at 1.25× input, the 1-hour tier at 2×, read from the `cache_creation` split the logs carry.
-- **No invented prices** — a model in no rate table is billed at $0 and named on stderr (and in `unpriced_models` under `--json`), rather than silently charged at a sibling or family rate. `opus-5-5` is not priced as `opus-5`.
+- **Accurate pricing** — ships with a LiteLLM-generated rate table. A model missing from that table and from `~/.claude/ccaudit-cache/prices.json` fetches LiteLLM and re-prices the cache, asking again about the same model at most once a day (`ccaudit refresh-prices` does the same on demand; `--offline` skips the network). Cache writes are billed per TTL: the 5-minute tier at 1.25× input, the 1-hour tier at 2×, read from the `cache_creation` split the logs carry.
+- **No invented prices** — a model in no rate table is billed at $0 and named on stderr (in `unpriced_models` under `--json`, and as a `+` after the cost in `statusline`), rather than silently charged at a sibling or family rate. `opus-5-5` is not priced as `opus-5`.
 - **Carbon footer** (`--carbon`) — energy / CO₂ / tree-year estimate for the reported window
-- **Deterministic filters** — `--since YYYYMMDD`, `--until`, `--project`, `--timezone` (local by default, `UTC` or `±HH:MM` on request), `--locale`, `--source`
+- **Deterministic filters** — `--since YYYYMMDD`, `--until`, `--project`, `--timezone` (local by default, following daylight saving; `UTC` or `±HH:MM` on request), `--locale`, `--source`
 - **Cross-provider reports** — `--all` sums every provider that has logs; `--by-agent` splits the rows per provider. Each is aggregated by its own `Source`, so nothing is ever priced against another provider's rate table.
-- **Config file** — `./ccaudit.json` or `~/.config/ccaudit/config.json` (or `--config PATH`) sets defaults, per-provider log directories, per-model price overrides keyed on the raw model name, and key rebinds. Schema at [`ccaudit.schema.json`](ccaudit.schema.json). Flags always beat the file.
+- **Config file** — `./ccaudit.json` or `~/.config/ccaudit/config.json` (or `--config PATH`) sets defaults, per-provider log directories, per-model price overrides keyed on the raw model name, and key rebinds. Schema at [`ccaudit.schema.json`](ccaudit.schema.json). Flags always beat the file, and a default for a flag the command doesn't take is ignored.
 - **Keyboard-driven, both surfaces** — every action in the TUI and the web dashboard is reachable from the keyboard, with the same bindings in each; `?` lists them and `:` opens a command palette. `[keys]` in the config rebinds an action (`{"keys":{"down":"n","palette":"ctrl-k"}}`) and moves it in the TUI *and* the generated bundle at once.
 - **Somewhere else to look** — `--logs-dir A,B` replaces a provider's default location with one or more roots, so an archive reports alongside (or instead of) `$HOME`.
 - **Numbers without the money** — `--no-cost` drops every dollar figure from the table, the TSV, and the JSON.
 - **mmap'd cache** — repeated runs on the same `~/.claude/projects/` read from a memory-mapped schema, zero deserialization
 - **Pluggable sources** — a `Source` trait (see `src/source/mod.rs`) abstracts log discovery, parsing, model pricing, and model normalization. Today ships **Claude Code** (`--source claude-code`, default) and **OpenAI Codex CLI** (`--source codex`); the trait accepts adapters for OpenCode, π / Pi, MCP servers, or any other agent that writes JSONL-shaped session logs.
-- **Single source of truth** — CLI `daily`, web sessions table, and web heatmap all read from one `cache::per_session_totals` pipeline. A test (`tests/uniformity.rs`) asserts they agree to the cent on every run.
+- **Single source of truth** — CLI `daily`, web sessions table, and web heatmap all add up the same usage rows. `tests/invariants.rs` holds every command, timezone and split to one total.
 - **Checked against a second implementation** — a nightly workflow seeds a synthetic corpus from a fresh seed, reports on it with both ccaudit and `ccusage`, and diffs the two. ccusage is a differential oracle rather than ground truth (the tools diverge on purpose over subagent transcripts and `<synthetic>` lines), so a breach is advisory: the step goes red, the job passes, and the seed in the summary reproduces the corpus exactly.
 
 ## Optional features
@@ -294,17 +293,24 @@ cargo install ccaudit --features full          # tui + web + locale (default omi
 
 ## TUI keybindings
 
-| key                | action                                    |
-| ------------------ | ----------------------------------------- |
-| `↑`/`↓` or `k`/`j` | move selection                            |
-| `Enter` or `→`     | open                                      |
-| `←` or `Esc`       | back                                      |
-| `/`                | search                                    |
-| `d`                | toggle dashboard (scoped to current view) |
-| `c`                | `claude -r <id>` — resume this session    |
-| `o`                | open the web view                         |
-| `r`                | reset all filters / scope                 |
-| `q`                | quit                                      |
+| key                    | action                                                                        |
+| ---------------------- | ----------------------------------------------------------------------------- |
+| `↑`/`↓` or `k`/`j`     | move the selection, or scroll                                                 |
+| `g`/`G`                | first / last row, or top / bottom                                             |
+| `PgUp`/`PgDn`          | page                                                                          |
+| `Enter`, `→` or `l`    | open                                                                          |
+| `←`, `h`, `Esc` or `q` | back; `Esc` and `q` clear a filter first, and exit from the project list      |
+| `/`                    | filter the list by words in its titles                                        |
+| `r`                    | clear the filters and widen the dashboard to every project                    |
+| `Tab`                  | expand session detail                                                         |
+| `d`                    | toggle the dashboard for what's on screen: everything, a project or a session |
+| `c`                    | resume the session: `claude -r <id>`, or `codex resume <id>`                  |
+| `o`                    | regenerate the web view and open it                                           |
+| `:`                    | command palette                                                               |
+| `?`                    | key reference                                                                 |
+| `Ctrl-C`               | quit                                                                          |
+
+`[keys]` in the config moves any of the letters, symbols and `Tab`. The other keys are fixed.
 
 ## Web dashboard keys
 
@@ -312,8 +318,8 @@ cargo install ccaudit --features full          # tui + web + locale (default omi
 | --------------- | -------------------------------- |
 | `d`             | toggle scoped dashboard          |
 | `m` / `t`       | pie: by model / by tool          |
-| `h` / `p` / `y` | histogram: hour / project / day  |
-| `l`             | histogram log/linear scale       |
+| `H` / `p` / `y` | histogram: hour / project / day  |
+| `L`             | histogram log/linear scale       |
 | `r`             | reset all filters / sort / scope |
 | `j`/`k`         | row navigation                   |
 
@@ -370,7 +376,7 @@ benches/bench-vs.sh                              # cross-tool wall-time table (v
 The bench builds a deterministic JSONL fixture in a tempdir (no
 dependency on `~/.claude/projects/`) and times the macro paths
 (`parse cold`, `parse warm`, `cache rebuild`, `cache warm mmap`,
-`cache::aggregate day` & `session`, `web::generate`) plus a few inner
+`cache::aggregate`, `web::generate`) plus a few inner
 loops (`parse_session`, `split_whitespace`, `Searcher::score`, `fnv1a`).
 
 ## License

@@ -1,6 +1,6 @@
 use crate::cache::LoadedCache;
 use crate::parse::{self, MessageKind, Project};
-use crate::source::{day_to_date, path_hash};
+use crate::source::{Source, path_hash};
 use crate::style;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -9,58 +9,90 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// What the web app actually consumes per project: just the name
-// (display + filter key) and the session list. Per-project totals
-// (tokens, cost, msg_count, last_active) are recomputed in JS from
-// sessions at render time so date / model filters can shrink them
-// — shipping pre-aggregated copies would lie under any active filter.
+/// `index.json`: everything the app needs before a session is opened.
+#[derive(Serialize)]
+struct Index<'a> {
+    /// Display names, unique; [`IndexUsage`] rows refer to them by
+    /// position.
+    models: &'a [String],
+    projects: Vec<IndexProject<'a>>,
+}
+
 #[derive(Serialize)]
 struct IndexProject<'a> {
     name: &'a str,
     sessions: Vec<IndexSession<'a>>,
 }
 
+/// No totals: the app adds up `usage`, under whatever filters are set, so
+/// its panels can't disagree with each other.
 #[derive(Serialize)]
 struct IndexSession<'a> {
     id: &'a str,
-    /// Conversation id `claude -r` can actually resume — a subagent
-    /// transcript resumes its parent, not itself.
-    resume_id: String,
-    /// Session's recorded working directory. `claude -r` resolves against
-    /// the project derived from the shell's cwd, so the copied command has
-    /// to `cd` there first or it won't find the conversation.
+    /// Command that reopens the session, to run in `cwd`.
+    resume: Option<Vec<String>>,
     cwd: Option<&'a str>,
     summary: Option<&'a str>,
     first_user_msg: Option<&'a str>,
-    total_input_tokens: u64,
-    total_output_tokens: u64,
-    total_cache_read: u64,
-    total_cache_create: u64,
-    // Pre-rendered rfc3339 strings — chrono can't hand out a borrowed
-    // representation, so these necessarily allocate. Kept owned.
     started_at: Option<String>,
     ended_at: Option<String>,
-    turn_count: usize,
-    model: Option<&'a str>,
-    msg_count: usize,
-    cost: f64,
-    // Per-token-type dollar costs. Sum to `cost`. Shipped so the
-    // web's cost-cell hover can show the real breakdown without
-    // re-pricing on the JS side.
-    cost_input: f64,
-    cost_output: f64,
-    cost_cache_read: f64,
-    cost_cache_create: f64,
+    msg_count: u32,
+    /// Messages, under `s/`.
     file: &'a str,
-    /// Per-hour token aggregates, each: `[unix_hour_ts, in, out, cr, cw]`.
-    /// Built from real per-message timestamps so the hour histogram
-    /// doesn't have to guess where within a session the tokens landed.
-    /// Compact array-of-arrays to keep JSON small.
-    hourly: &'a [[u64; 5]],
-    /// Count of `ToolUse` invocations by `tool_name`, aggregated across
-    /// this session. Powers the dashboard pie chart's `by tool` mode.
-    /// Small map — each session touches maybe 5–20 distinct tools.
+    usage: Vec<IndexUsage>,
+    /// Tool calls by tool name.
     tool_counts: &'a FxHashMap<String, u32>,
+}
+
+/// One usage row: quarter-hour start, model position (-1 for unknown),
+/// then input, output, cache-read and cache-write tokens, and the cost of
+/// each. An array on the wire, as there are thousands.
+#[derive(Serialize)]
+struct IndexUsage(i64, i32, u64, u64, u64, u64, f64, f64, f64, f64);
+
+/// The display names of `cache`'s models, and which of them each model id
+/// goes by: dated releases of one model share a name.
+fn model_names(cache: &LoadedCache, source: &dyn Source) -> (Vec<String>, Vec<i32>) {
+    let mut names: Vec<String> = Vec::new();
+    let ids = cache
+        .models
+        .iter()
+        .map(|raw| {
+            let name = source.normalize_model(raw);
+            let at = names.iter().position(|n| *n == name).unwrap_or_else(|| {
+                names.push(name.into_owned());
+                names.len() - 1
+            });
+            i32::try_from(at).unwrap_or(-1)
+        })
+        .collect();
+    (names, ids)
+}
+
+fn index_usage(cache: &LoadedCache, row: usize, model_ids: &[i32]) -> Vec<IndexUsage> {
+    cache
+        .usage_of(row)
+        .iter()
+        .map(|r| {
+            let t = r.tokens();
+            let c = cache.price(r).cost;
+            IndexUsage(
+                r.start_ts(),
+                model_ids
+                    .get(usize::from(r.model_id))
+                    .copied()
+                    .unwrap_or(-1),
+                t.input,
+                t.output,
+                t.cache_read,
+                t.cache_write,
+                c.input,
+                c.output,
+                c.cache_read,
+                c.cache_write,
+            )
+        })
+        .collect()
 }
 
 fn build_tool_counts_from(messages: &[parse::Message]) -> FxHashMap<String, u32> {
@@ -113,105 +145,6 @@ fn build_css_tokens() -> String {
     s
 }
 
-fn build_hourly_from(messages: &[parse::Message]) -> Vec<[u64; 5]> {
-    let mut map: FxHashMap<u64, (u64, u64, u64, u64)> = FxHashMap::default();
-    for msg in messages {
-        let Some(ts) = msg.timestamp else { continue };
-        let Some(tok) = msg.tokens.as_ref() else {
-            continue;
-        };
-        let hour_ts = (ts.timestamp().max(0) as u64 / 3600) * 3600;
-        let entry = map.entry(hour_ts).or_default();
-        entry.0 += tok.input;
-        entry.1 += tok.output;
-        entry.2 += tok.cache_read;
-        entry.3 += tok.cache_create;
-    }
-    let mut out: Vec<[u64; 5]> = map
-        .into_iter()
-        .map(|(t, (i, o, cr, cw))| [t, i, o, cr, cw])
-        .collect();
-    out.sort_unstable_by_key(|row| row[0]);
-    out
-}
-
-/// Compact daily rollup shipped alongside `index.json`. Derived from
-/// `cache::aggregate(.., Bucket::Day, ..)` — the exact same code path
-/// that powers `ccaudit daily`, so the heatmap and the CLI usage table
-/// agree to the cent.
-///
-/// `rows` are flat `[day_idx, project_idx, model_idx, input, output,
-/// cache_read, cache_create, cost]`. Strings are interned into the top
-/// `p` / `m` / `d` arrays so a year of history stays under ~100 KB.
-#[derive(Serialize)]
-struct DailyIndex<'a> {
-    p: &'a [String], // project names (index space matches `rows[_][1]`)
-    m: &'a [String], // model names — empty string for unknown
-    d: Vec<String>,  // day strings in YYYY-MM-DD form
-    rows: Vec<DailyRow>,
-}
-
-// `serde_json` serializes `(i32, i32, i32, u64, u64, u64, u64, f64)` as
-// a heterogeneous JSON array — matches the compact wire format the
-// `hourly` field already uses.
-#[derive(Serialize)]
-struct DailyRow(i32, i32, i32, u64, u64, u64, u64, f64);
-
-fn build_daily_index(cache: &LoadedCache) -> DailyIndex<'_> {
-    // Preaggs are already cross-session-deduped and priced per-message
-    // model at build time, keyed on (day, model_id, project_id). So
-    // the "daily" rollup is just a projection: group by (day, project,
-    // model) and collect ordered indices for each string dimension.
-    let mut day_idx: FxHashMap<i32, i32> = FxHashMap::default();
-    let mut days: Vec<i32> = Vec::new();
-
-    let mut rows: Vec<DailyRow> = Vec::with_capacity(cache.preaggs().len());
-    for p in cache.preaggs() {
-        let di = *day_idx.entry(p.day).or_insert_with(|| {
-            let i = i32::try_from(days.len()).unwrap_or(i32::MAX);
-            days.push(p.day);
-            i
-        });
-        // project_id == u16::MAX is reserved for providers without a
-        // project concept; Claude Code always sets one, but stay defensive.
-        let pi = if (p.project_id as usize) < cache.projects.len() {
-            i32::from(p.project_id)
-        } else {
-            -1
-        };
-        let mi = if p.model_id == u16::MAX {
-            -1
-        } else {
-            i32::from(p.model_id)
-        };
-        rows.push(DailyRow(
-            di,
-            pi,
-            mi,
-            u64::from(p.input),
-            u64::from(p.output),
-            u64::from(p.cache_read),
-            u64::from(p.cache_create),
-            p.total_cost(),
-        ));
-    }
-
-    // Day strings are small but numerous — render once here rather than
-    // letting the JS do it per cell. Same YYYY-MM-DD form the existing
-    // heatmap keys on, so the lookup stays O(1).
-    let d: Vec<String> = days
-        .iter()
-        .map(|&d| day_to_date(d).format("%Y-%m-%d").to_string())
-        .collect();
-
-    DailyIndex {
-        p: &cache.projects,
-        m: &cache.models,
-        d,
-        rows,
-    }
-}
-
 /// One provider's entry in the bundle manifest.
 ///
 /// The web app reads these to populate the source dropdown, so it can
@@ -258,10 +191,10 @@ pub fn write_shell(
     write_index_html(out_dir, key_overrides)
 }
 
-// Incremental generate cache. Bump when the session JSON shape, the
-// tokenize keep-rules, or the hourly/tool_counts layout change — a
-// leftover `.derived` would otherwise look fresh forever.
-const WEB_CACHE_VERSION: u32 = 2;
+// Incremental generate cache. Bump when a generated file's shape, the
+// tokenize keep-rules, or the tool_counts layout change — a leftover
+// `.derived` would otherwise look fresh forever.
+const WEB_CACHE_VERSION: u32 = 3;
 const STAMP_NAME: &str = ".stamp";
 const DERIVED_NAME: &str = ".derived";
 
@@ -292,7 +225,6 @@ struct DerivedSession {
     /// `words` because a later summary replaces the title rather than
     /// adding to it.
     title_words: Vec<u32>,
-    hourly: Vec<[u64; 5]>,
     tool_counts: FxHashMap<String, u32>,
 }
 
@@ -423,12 +355,12 @@ const fn absorb(h: &mut u64, x: u64) {
     *h = h.wrapping_mul(0x0100_0000_01b3);
 }
 
-/// Fingerprint of everything `index.json` / `search.json` depend on.
-/// JSONL mtime+size catch content edits; preagg costs catch a price-table
-/// rebuild that would otherwise leave the heatmap showing yesterday's rates.
+/// Fingerprint of everything `index.json` / `search.json` depend on: each
+/// log as listed, and the usage and prices behind it.
 fn input_digest(projects: &[Project], cache: &LoadedCache) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325;
     absorb(&mut h, u64::from(WEB_CACHE_VERSION));
+    absorb(&mut h, cache.prices());
     for project in projects {
         absorb(&mut h, crate::source::fnv1a(project.name.as_bytes()));
         for session in &project.sessions {
@@ -436,22 +368,9 @@ fn input_digest(projects: &[Project], cache: &LoadedCache) -> u64 {
             let (mt, sz) = session_fingerprint(session);
             absorb(&mut h, mt);
             absorb(&mut h, sz);
-            absorb(&mut h, session.cost.to_bits());
-            absorb(&mut h, u64::from(session.msg_count));
+            absorb(&mut h, session.usage.tokens.total());
+            absorb(&mut h, session.usage.cost.total().to_bits());
         }
-    }
-    for p in cache.preaggs() {
-        absorb(&mut h, p.day as u64);
-        absorb(&mut h, u64::from(p.project_id));
-        absorb(&mut h, u64::from(p.model_id));
-        absorb(&mut h, u64::from(p.input));
-        absorb(&mut h, u64::from(p.output));
-        absorb(&mut h, u64::from(p.cache_read));
-        absorb(&mut h, u64::from(p.cache_create));
-        absorb(&mut h, p.cost_input.to_bits());
-        absorb(&mut h, p.cost_output.to_bits());
-        absorb(&mut h, p.cost_cache_read.to_bits());
-        absorb(&mut h, p.cost_cache_create.to_bits());
     }
     h
 }
@@ -603,7 +522,6 @@ fn derive_from_messages(
         lineage,
         words: Vec::new(),
         title_words: Vec::new(),
-        hourly: build_hourly_from(messages),
         tool_counts: build_tool_counts_from(messages),
     };
     let words = NewWords {
@@ -618,9 +536,9 @@ fn derive_from_messages(
 /// only the messages added since, when the per-session cache can say
 /// which those are. `None` means rebuild the session instead.
 ///
-/// The messages go on the end of `s/<hash>.json`, and counts, hourly
-/// totals and words fold in. Each is a sum or a union over messages,
-/// so the result is what a rebuild from every message gives.
+/// The messages go on the end of `s/<hash>.json`, and counts and words
+/// fold in. Each is a sum or a union over messages, so the result is what
+/// a rebuild from every message gives.
 fn extend_derived(
     session: &parse::Session,
     json_path: &Path,
@@ -633,7 +551,6 @@ fn extend_derived(
         .msg_count
         .saturating_add(u32::try_from(added.len()).unwrap_or(u32::MAX));
     (prior.mtime, prior.size) = session_fingerprint(session);
-    merge_hourly(&mut prior.hourly, build_hourly_from(&added));
     for (tool, n) in build_tool_counts_from(&added) {
         *prior.tool_counts.entry(tool).or_insert(0) += n;
     }
@@ -643,23 +560,6 @@ fn extend_derived(
         extends: true,
     };
     Some((prior, words))
-}
-
-/// Add `more` into `hourly`; both are sorted by hour, as
-/// [`build_hourly_from`] returns them.
-fn merge_hourly(hourly: &mut Vec<[u64; 5]>, more: Vec<[u64; 5]>) {
-    for row in more {
-        match hourly.binary_search_by_key(&row[0], |r| r[0]) {
-            Ok(i) => {
-                if let Some(have) = hourly.get_mut(i) {
-                    for (a, b) in have.iter_mut().zip(row).skip(1) {
-                        *a += b;
-                    }
-                }
-            }
-            Err(i) => hourly.insert(i, row),
-        }
-    }
 }
 
 /// Append `added` to the session JSON array at `path`, which holds
@@ -836,9 +736,12 @@ fn write_json_str(w: &mut impl Write, s: &str) -> std::io::Result<()> {
 
 /// A session's messages and the lineage of the cache entry they came
 /// from — 0 when they had to be parsed from the log instead.
-fn load_session_messages(session: &parse::Session) -> (Vec<parse::Message>, u64) {
+fn load_session_messages(
+    session: &parse::Session,
+    source: &dyn Source,
+) -> (Vec<parse::Message>, u64) {
     parse::load_messages_with_lineage(&session.file_path)
-        .or_else(|| parse::parse_session(&session.file_path).map(|s| (s.messages, 0)))
+        .or_else(|| Some((source.parse_messages(&session.file_path)?.messages, 0)))
         .unwrap_or_default()
 }
 
@@ -869,11 +772,16 @@ fn report_wrote(out_dir: &Path, projects: &[Project], quiet: bool) {
 //
 // Warm runs skip work whose JSONL fingerprint hasn't moved: session
 // JSON files are keyed by path hash (stable across project reorder),
-// `.derived` remembers per-session search words / hourly / tool counts,
+// `.derived` remembers per-session search words and tool counts,
 // and `.stamp` lets an unchanged tree return without rewriting the
 // 100s-of-MB `s/` tree at all.
 #[allow(clippy::print_stderr)]
-pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> std::io::Result<()> {
+pub fn generate(
+    projects: &[Project],
+    cache: &LoadedCache,
+    source: &dyn Source,
+    out_dir: &Path,
+) -> std::io::Result<()> {
     use rayon::prelude::*;
     let quiet = std::env::var_os("CCAUDIT_QUIET").is_some();
     let prof = std::env::var_os("CCAUDIT_PROF").is_some();
@@ -909,7 +817,7 @@ pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> st
     // Parallel: reuse a session whose JSONL fingerprint still matches
     // its entry + `s/<hash>.json`; extend one whose log only grew from
     // the messages it gained; otherwise load `.msgs` once, write the
-    // JSON, and derive search words / hourly / tool counts — then drop
+    // JSON, and derive search words and tool counts — then drop
     // the messages. This is the only place that touches `.msgs` during
     // web generate.
     let per_session: Vec<std::io::Result<PerSession>> = all_sessions
@@ -924,7 +832,7 @@ pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> st
             let (derived, new_words) = match prior {
                 Some(mut d) if fresh(&d) => {
                     if !json_path.is_file() {
-                        let (messages, lineage) = load_session_messages(session);
+                        let (messages, lineage) = load_session_messages(session, source);
                         d.json_len = write_session_json(&json_path, &messages)?;
                         d.lineage = lineage;
                     }
@@ -939,7 +847,7 @@ pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> st
                         (d, Some(words))
                     } else {
                         let _ = misses.fetch_add(1, Ordering::Relaxed);
-                        let (messages, lineage) = load_session_messages(session);
+                        let (messages, lineage) = load_session_messages(session, source);
                         let json_len = write_session_json(&json_path, &messages)?;
                         let (d, words) =
                             derive_from_messages(session, &messages, json_len, lineage);
@@ -986,61 +894,31 @@ pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> st
     let vocab = write_search_index(&search_path, interner, &mut per_session)?;
     save_derived(out_dir, &vocab, &per_session)?;
 
-    // `per_session` is in flat project→session order, the order
-    // `all_sessions` walked, so re-walking the projects tree pairs each
-    // session with its entry. The index borrows from both.
-    let mut entries = per_session.iter();
-    let index: Vec<IndexProject> = projects
+    let (models, model_ids) = model_names(cache, source);
+    let row_of: FxHashMap<u64, usize> = cache
+        .sessions()
         .iter()
-        .map(|project| IndexProject {
-            name: &project.name,
-            sessions: project
-                .sessions
-                .iter()
-                .zip(&mut entries)
-                .map(|(session, ps)| IndexSession {
-                    id: &session.id,
-                    resume_id: crate::source::claude_code::resume_target_of(&session.file_path)
-                        .unwrap_or_else(|| session.id.clone()),
-                    cwd: session.cwd.as_deref(),
-                    summary: session.summary.as_deref(),
-                    first_user_msg: session.first_user_msg.as_deref(),
-                    total_input_tokens: session.total_input_tokens,
-                    total_output_tokens: session.total_output_tokens,
-                    total_cache_read: session.total_cache_read,
-                    total_cache_create: session.total_cache_create,
-                    started_at: session.started_at.map(|t| t.to_rfc3339()),
-                    ended_at: session.ended_at.map(|t| t.to_rfc3339()),
-                    turn_count: session.turn_count,
-                    model: session.model.as_deref(),
-                    msg_count: session.msg_count as usize,
-                    cost: session.cost,
-                    cost_input: session.cost_input,
-                    cost_output: session.cost_output,
-                    cost_cache_read: session.cost_cache_read,
-                    cost_cache_create: session.cost_cache_create,
-                    file: &ps.filename,
-                    hourly: &ps.derived.hourly,
-                    tool_counts: &ps.derived.tool_counts,
-                })
-                .collect(),
-        })
+        .enumerate()
+        .map(|(row, s)| (s.path_hash, row))
         .collect();
-
-    // Single top-level document for the web client: `projects` is the
-    // existing session/message tree; `daily` is derived from the shared
-    // aggregation cache (same substrate as `ccaudit daily`) so the
-    // heatmap can't drift from the CLI numbers. One fetch, one HTTP
-    // cache entry, one source of truth.
-    #[derive(Serialize)]
-    struct Index<'a> {
-        projects: &'a [IndexProject<'a>],
-        daily: DailyIndex<'a>,
-    }
-    let daily = build_daily_index(cache);
+    let index_session =
+        |session, ps| index_session(session, ps, source, cache, &row_of, &model_ids);
+    // `per_session` is in the order `all_sessions` walked the projects.
+    let mut entries = per_session.iter();
     let index_doc = Index {
-        projects: &index,
-        daily,
+        models: &models,
+        projects: projects
+            .iter()
+            .map(|project| IndexProject {
+                name: &project.name,
+                sessions: project
+                    .sessions
+                    .iter()
+                    .zip(&mut entries)
+                    .map(|(session, ps)| index_session(session, ps))
+                    .collect(),
+            })
+            .collect(),
     };
     let index_path = out_dir.join("index.json");
     let mut index_w = BufWriter::with_capacity(256 << 10, fs::File::create(&index_path)?);
@@ -1071,6 +949,32 @@ pub fn generate(projects: &[Project], cache: &LoadedCache, out_dir: &Path) -> st
     Ok(())
 }
 
+fn index_session<'a>(
+    session: &'a parse::Session,
+    ps: &'a PerSession,
+    source: &dyn Source,
+    cache: &LoadedCache,
+    row_of: &FxHashMap<u64, usize>,
+    model_ids: &[i32],
+) -> IndexSession<'a> {
+    IndexSession {
+        id: &session.id,
+        resume: source.resume_command(session),
+        cwd: session.cwd.as_deref(),
+        summary: session.summary.as_deref(),
+        first_user_msg: session.first_user_msg.as_deref(),
+        started_at: session.started_at.map(|t| t.to_rfc3339()),
+        ended_at: session.ended_at.map(|t| t.to_rfc3339()),
+        msg_count: session.msg_count,
+        file: &ps.filename,
+        usage: row_of
+            .get(&ps.path_hash)
+            .map(|&row| index_usage(cache, row, model_ids))
+            .unwrap_or_default(),
+        tool_counts: &ps.derived.tool_counts,
+    }
+}
+
 /// Byte counts for the build-stats lines. Below a kilobyte the count is
 /// printed in bytes: a provider with one short session has a real index
 /// of a few dozen bytes, and rounding it to `0KB` reads as a failure.
@@ -1085,6 +989,7 @@ fn fmt_bytes(n: u64) -> String {
 // The HTML shell is provider-agnostic: it ships the app, and the app
 // picks which `{source}/index.json` to load from `sources.json`. Written
 // once per bundle rather than once per provider.
+#[allow(clippy::print_stderr)]
 fn write_index_html(
     out_dir: &Path,
     key_overrides: &std::collections::BTreeMap<String, String>,
@@ -1106,7 +1011,10 @@ fn write_index_html(
     f.write_all(css.as_bytes())?;
     f.write_all(b"</style>\n</head>\n<body>\n<div id=\"narrow\" role=\"alert\"><strong>ccaudit is desktop-only</strong>The views are dense and table-heavy \xe2\x80\x94 they need a wider viewport than this device offers. Open ccaudit on a laptop or desktop browser.</div>\n<div id=\"app\">\n  <header>\n    <div class=\"bar\">\n      <button id=\"back\" onclick=\"goBack()\" class=\"hidden\" aria-label=\"back\">&larr;</button>\n      <nav id=\"crumbs\" class=\"crumbs\" aria-label=\"breadcrumb\">\n        <span class=\"crumb-lbl\">project:</span><a id=\"crumb-p\" class=\"crumb dim\" onclick=\"crumbClickP()\" role=\"button\" tabindex=\"0\">\xe2\x80\x94</a>\n        <span class=\"crumb-sep\" aria-hidden=\"true\">/</span>\n        <span class=\"crumb-lbl\">session:</span><a id=\"crumb-s\" class=\"crumb dim\" onclick=\"crumbClickS()\" role=\"button\" tabindex=\"0\">\xe2\x80\x94</a>\n      </nav>\n      <div class=\"filterset\" role=\"toolbar\" aria-label=\"filters\">\n        <input id=\"search\" type=\"search\" placeholder=\"/ search\" autocomplete=\"off\" spellcheck=\"false\" aria-label=\"search\">\n        <button class=\"pbtn reset\" onclick=\"resetAll()\" title=\"clear all filters / sort / scope (r)\" aria-label=\"reset filters\">reset</button>\n        <input id=\"dfrom\" type=\"date\" class=\"dateinp\" title=\"from date\" aria-label=\"from date\">\n        <input id=\"dto\" type=\"date\" class=\"dateinp\" title=\"to date\" aria-label=\"to date\">\n        <div class=\"presets\" role=\"group\" aria-label=\"date preset\">\n          <button class=\"pbtn\" data-days=\"7\" onclick=\"setDateRange(7)\">7d</button>\n          <button class=\"pbtn\" data-days=\"30\" onclick=\"setDateRange(30)\">30d</button>\n          <button class=\"pbtn\" data-days=\"90\" onclick=\"setDateRange(90)\">90d</button>\n          <button class=\"pbtn\" data-days=\"0\" onclick=\"setDateRange(null)\">all</button>\n        </div>\n        <div id=\"mfilt\" class=\"drop\" data-drop=\"model\" title=\"filter by model\"></div>\n        <div id=\"sfilt\" class=\"drop\" data-drop=\"source\" title=\"switch provider (reset returns to the one this bundle opened with)\"></div>\n      </div>\n      <button id=\"keyhelp-btn\" class=\"pbtn\" onclick=\"toggleKeyHelp()\" title=\"keyboard shortcuts (?)\" aria-label=\"keyboard shortcuts\">?</button>\n    </div>\n  </header>\n  <main id=\"main\" role=\"main\"><div class=\"loading\" role=\"status\" aria-live=\"polite\">loading...</div></main>\n  <button id=\"btt\" onclick=\"document.getElementById('main').scrollTo({top:0,behavior:'smooth'})\" title=\"back to top\" aria-label=\"back to top\">\xe2\x86\x91</button>\n</div>\n<script>\n")?;
     // Emitted before app.js so its `const REBIND` sees the binding.
-    let (keymap, _) = crate::keymap::Keymap::new(key_overrides);
+    let (keymap, warnings) = crate::keymap::Keymap::new(key_overrides);
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
     let rebind = serde_json::to_string(&keymap.web_rebind()).unwrap_or_else(|_| String::from("{}"));
     f.write_all(format!("var CCAUDIT_REBIND = {rebind};\n").as_bytes())?;
     f.write_all(UTIL.as_bytes())?;
@@ -1199,6 +1107,11 @@ mod tests {
         assert_eq!(toks("日本"), ["日本"]);
         assert_eq!(toks("café"), ["café"]);
         assert_eq!(toks("oauth2 utf8"), ["oauth2", "utf8"]);
+        // Vowel signs are part of the word; case folds per character.
+        assert_eq!(toks("हिन्दी"), ["दी", "हिन"]);
+        assert_eq!(toks("สวัสดีครับ"), ["สวัสดีครับ"]);
+        assert_eq!(toks("İstanbul"), ["i\u{307}stanbul"]);
+        assert_eq!(toks("ΟΔΟΣ οδός"), ["οδοσ", "οδός"]);
         assert_eq!(toks(""), Vec::<String>::new());
     }
 
@@ -1242,7 +1155,6 @@ mod tests {
                 lineage: 0,
                 words: Vec::new(),
                 title_words: Vec::new(),
-                hourly: Vec::new(),
                 tool_counts: FxHashMap::default(),
             },
             new_words: Some(NewWords {

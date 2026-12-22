@@ -23,8 +23,7 @@
 //     parse warm (eager)      — per-session cache hit incl. messages blob
 //     cache rebuild           — rebuild .db from parsed sessions
 //     cache warm mmap         — mmap the existing .db
-//     cache::aggregate (day)  — fast pre-agg path (CLI `daily` / `monthly`)
-//     cache::aggregate (sess) — slow per-line dedup path (CLI `session`)
+//     cache::aggregate        — usage rows → a report's rows
 //     web::generate           — full static-site materialization (cold)
 //     web::generate (warm)    — stamp-hit no-op after a previous generate
 //
@@ -50,6 +49,7 @@
     unsafe_code
 )]
 
+use ccaudit::tz::Zone;
 use ccaudit::{cache, parse, source};
 // Gated benches: `web::generate` needs the `web` feature, `search::Searcher`
 // needs `tui`. Gating the imports + their bench blocks keeps the bench
@@ -365,10 +365,8 @@ fn run_macro(
         total_msgs as u64,
     );
 
-    // parse warm (eager): header + .msgs blob for every session.
-    // Models the pre-split behavior where every cold start deserialized
-    // the full message tree per session. The difference vs "parse warm"
-    // is the deserialize-messages cost the split avoided.
+    // parse warm (eager): header + .msgs blob for every session. The
+    // difference vs "parse warm" is what reading every message costs.
     let projects = parse::load_all_projects(src);
     let session_paths: Vec<PathBuf> = projects
         .iter()
@@ -413,30 +411,30 @@ fn run_macro(
     });
     record(out, &fmt_name(group, "cache warm mmap"), s);
 
-    // cache::aggregate fast path (UTC day) — what `ccaudit daily` runs
-    let cached = cache::load(src);
-    let opts = cache::FilterOpts {
-        since_day: None,
-        until_day: None,
+    let loaded = [(src, cache::load(src))];
+    let zone = Zone::local();
+    let filter = cache::Filter {
+        since: None,
+        until: None,
         project: None,
-        tz_offset_secs: 0,
+        zone: &zone,
     };
-    let s = time(runs, || {
-        let _ = cache::aggregate(&cached, cache::Bucket::Day, &opts, false, src);
-    });
-    record(out, &fmt_name(group, "agg day (preagg)"), s);
-
-    // cache::aggregate slow path — Session bucket walks per-line, dedups
-    let s = time(runs, || {
-        let _ = cache::aggregate(&cached, cache::Bucket::Session, &opts, false, src);
-    });
-    record(out, &fmt_name(group, "agg session (live)"), s);
+    for (name, bucket) in [
+        ("agg day", cache::Bucket::Day),
+        ("agg session", cache::Bucket::Session),
+    ] {
+        let s = time(runs, || {
+            let _ = cache::aggregate(&loaded, bucket, cache::SplitBy::Nothing, &filter);
+        });
+        record(out, &fmt_name(group, name), s);
+    }
 
     // web::generate full pipeline (only built with the `web` feature).
     // The output dir is removed in untimed setup so the measurement is
     // generation only, not `remove_dir_all` of the previous run.
     #[cfg(feature = "web")]
     {
+        let [(_, usage)] = &loaded;
         let parsed = parse::load_all_projects(src);
         let web_out = cache_dir.parent().unwrap().join("web-out");
         let s = time_with_setup(
@@ -445,7 +443,7 @@ fn run_macro(
                 let _ = fs::remove_dir_all(&web_out);
             },
             || {
-                web::generate(&parsed, &cached, &web_out).unwrap();
+                web::generate(&parsed, usage, src, &web_out).unwrap();
             },
         );
         record(out, &fmt_name(group, "web::generate"), s);
@@ -453,7 +451,7 @@ fn run_macro(
         // stamp-hit path that `ccaudit web` should take when logs haven't
         // moved.
         let s = time(runs, || {
-            web::generate(&parsed, &cached, &web_out).unwrap();
+            web::generate(&parsed, usage, src, &web_out).unwrap();
         });
         record(out, &fmt_name(group, "web::generate (warm)"), s);
     }

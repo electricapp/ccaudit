@@ -1,7 +1,10 @@
 // CLI parser — hand-rolled to avoid pulling in clap (~300KB of code).
 // Shape: one positional subcommand + global flags + mode-scoped flags.
 
+use crate::source::SourceKind;
+use crate::tz::Zone;
 use chrono::NaiveDate;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Cmd {
@@ -104,8 +107,8 @@ pub struct Options {
     pub json: bool,
     pub breakdown: bool,
     pub compact: bool,
-    pub tz_offset_secs: i32, // 0 = UTC
-    pub tz_label: String,    // for display
+    pub zone: Zone,
+    pub tz_label: String, // for display
     pub locale: Option<String>,
     pub instances: bool,
     pub project: Option<String>,
@@ -118,7 +121,7 @@ pub struct Options {
     /// CI / scripts / the integration test that asserts CLI ⟷ web
     /// uniformity without spawning a browser.
     pub no_serve: bool,
-    pub source: crate::source::SourceKind,
+    pub source: SourceKind,
     /// Report every provider that has logs, summed, instead of the one
     /// `--source` names. Implied by `--by-agent`.
     pub all_sources: bool,
@@ -140,20 +143,15 @@ pub struct Options {
     /// price row, the TSV's trailing field, and the JSON's `cost_usd`
     /// keys. For sharing token volumes without disclosing spend.
     pub no_cost: bool,
-    /// Directories to read `--source`'s logs from, replacing its default
-    /// location. Empty means "use the default". Several roots let one
-    /// run cover a live directory plus an archive.
-    pub logs_dirs: Vec<String>,
-    /// Config file that was actually loaded, if any. Set by the parser
-    /// after the search; `--config` names one explicitly and a path that
-    /// doesn't exist is an error rather than a silent fallback.
+    /// Directories to read a provider's logs from in place of its default
+    /// one: `--logs-dir` for `source`, the config for the rest.
+    pub log_roots: Vec<(SourceKind, Vec<PathBuf>)>,
+    /// Config file named by `--config`. One that doesn't exist is an
+    /// error rather than a silent fallback.
     pub config_path: Option<String>,
-    /// Per-source log roots from the config. `--logs-dir` overrides the
-    /// selected source; this can set several at once.
-    pub config_log_roots: Vec<(String, Vec<std::path::PathBuf>)>,
     /// Per-model price overrides from the config, keyed on the raw model
     /// name as it appears in the logs.
-    pub config_prices: Vec<(String, crate::source::Pricing)>,
+    pub config_prices: Vec<(String, crate::usage::Pricing)>,
     /// Config `[keys]` rebinds, by action id.
     pub config_keys: std::collections::BTreeMap<String, String>,
     /// Force-disable ANSI color regardless of TTY detection. Mirrors the
@@ -192,16 +190,10 @@ pub struct Options {
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
-    // Local by default: UTC buckets split one evening's work across two
-    // day rows west of Greenwich, and put every row out of step with
-    // ccusage. `Local` can't fail to parse; the fallback avoids an unwrap.
-    let (tz_offset_secs, tz_label) =
-        parse_timezone("Local").unwrap_or_else(|_| (0, "UTC".to_string()));
-    let mut o = Options {
-        tz_offset_secs,
-        tz_label,
-        ..Default::default()
-    };
+    let mut o = Options::default();
+    let mut source: Option<SourceKind> = None;
+    let mut timezone: Option<(Zone, String)> = None;
+    let mut logs_dirs: Vec<PathBuf> = Vec::new();
 
     // Accept `--flag=value` by expanding it into `--flag value` before
     // the match below — both spellings are common muscle memory. A
@@ -214,24 +206,6 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             _ => vec![a.clone()],
         })
         .collect();
-
-    // The config seeds defaults BEFORE flags are read, so the loop below
-    // overwrites them naturally and the command line always wins. Doing
-    // it after would need a "was this flag given?" bit on every field
-    // just to know what may be overridden.
-    //
-    // `--config` therefore has to be found ahead of its own parse, hence
-    // the pre-scan. It stays in the loop as well so an unknown-flag
-    // error can't fire on it.
-    let explicit_config = args
-        .iter()
-        .position(|a| a == "--config")
-        .and_then(|p| args.get(p + 1))
-        .map(String::as_str);
-    if let Some((path, cfg)) = crate::config::load(explicit_config)? {
-        apply_config(&mut o, &cfg)?;
-        o.config_path = Some(path.to_string_lossy().into_owned());
-    }
 
     // First positional token, if present, may be a subcommand.
     let mut i = 0usize;
@@ -334,10 +308,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 i += 2;
             }
             "--timezone" | "--tz" => {
-                let raw = next()?.to_string();
-                let (offset, label) = parse_timezone(&raw)?;
-                o.tz_offset_secs = offset;
-                o.tz_label = label;
+                timezone = Some(parse_timezone(next()?)?);
                 i += 2;
             }
             "--locale" => {
@@ -349,8 +320,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 i += 2;
             }
             "--source" => {
-                use std::str::FromStr as _;
-                o.source = crate::source::SourceKind::from_str(next()?)?;
+                source = Some(next()?.parse()?);
                 i += 2;
             }
             "--port" => {
@@ -395,17 +365,15 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 i += 2;
             }
             "--logs-dir" => {
-                let raw = next()?;
-                let dirs: Vec<String> = raw
+                logs_dirs = next()?
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
+                    .map(crate::config::expand_home)
                     .collect();
-                if dirs.is_empty() {
+                if logs_dirs.is_empty() {
                     return Err("--logs-dir needs at least one directory".to_string());
                 }
-                o.logs_dirs = dirs;
                 i += 2;
             }
             "--version" | "-V" => {
@@ -509,6 +477,51 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
 
+    // Help and `--version` bypass flag scoping and the config: the user
+    // asked for one of those, and `ccaudit blocks --active --version`
+    // should print the version.
+    if matches!(o.cmd, Cmd::Help | Cmd::Version) {
+        return Ok(o);
+    }
+    validate_flag_scopes(&o, source)?;
+
+    // Flags were checked on their own above: a config supplies defaults,
+    // and one for a flag this command doesn't take is not a mistake.
+    let cfg = crate::config::load(o.config_path.as_deref())?
+        .map(|(_, cfg)| cfg)
+        .unwrap_or_default();
+    o.source = source.or(cfg.source).unwrap_or_default();
+    // Local unless asked otherwise: UTC days split an evening's work in
+    // two west of Greenwich.
+    let from_config = || {
+        let tz = cfg.timezone.as_deref().unwrap_or("Local");
+        parse_timezone(tz).map_err(|e| format!("config `timezone`: {e}"))
+    };
+    (o.zone, o.tz_label) = timezone.map_or_else(from_config, Ok)?;
+    if REPORT_CMDS.contains(&o.cmd) {
+        o.compact |= cfg.compact == Some(true);
+        o.breakdown |= cfg.breakdown == Some(true) && !o.by_agent;
+        o.no_cost |= cfg.no_cost == Some(true) && o.cost_limit.is_none();
+        o.locale = o.locale.or_else(|| cfg.locale.clone());
+    }
+    o.config_prices = cfg.price_overrides();
+    o.config_keys.clone_from(&cfg.keys);
+    o.log_roots = cfg.log_roots();
+    if !logs_dirs.is_empty() {
+        o.log_roots.retain(|(kind, _)| *kind != o.source);
+        o.log_roots.push((o.source, logs_dirs));
+    }
+    // An archive that isn't mounted shouldn't cost the rest of a report,
+    // but with no directory at all, "no usage" would be the wrong answer.
+    let in_use = o.sources();
+    for (_, roots) in o.log_roots.iter().filter(|(kind, _)| in_use.contains(kind)) {
+        if let [missing, ..] = roots.as_slice() {
+            if roots.iter().all(|r| !r.is_dir()) {
+                return Err(format!("log directory not found: {}", missing.display()));
+            }
+        }
+    }
+
     // --locale is parsed unconditionally so lean builds can explain what
     // to do instead of silently ignoring the flag.
     #[cfg(not(feature = "locale"))]
@@ -525,53 +538,18 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
 
-    // Help and `--version` bypass flag scoping — the user asked for one of
-    // those, so honor it instead of erroring on an out-of-scope flag
-    // (`ccaudit blocks --active --version` should print the version).
-    if o.cmd != Cmd::Help && o.cmd != Cmd::Version {
-        validate_flag_scopes(&o)?;
-    }
-
     Ok(o)
 }
 
-/// Every long-flag spelling we recognize (sans leading dashes). Used
-/// only by the typo-hint matcher on an unknown flag, so it doesn't
-/// need to track which command each applies to — `validate_flag_scopes`
-/// handles correctness; this just rescues typos like `--complact`.
-/// Seed `o` from a loaded config. Flag parsing runs afterwards and
-/// overwrites anything it sets, so this only ever supplies defaults.
-///
-/// Values are validated exactly as the equivalent flag would be — a bad
-/// timezone in a config file should fail the same way `--timezone junk`
-/// does, naming the file so the user knows where to look.
-fn apply_config(o: &mut Options, cfg: &crate::config::Config) -> Result<(), String> {
-    if let Some(s) = cfg.source.as_deref() {
-        use std::str::FromStr as _;
-        o.source =
-            crate::source::SourceKind::from_str(s).map_err(|e| format!("config `source`: {e}"))?;
+impl Options {
+    /// The providers this command reads.
+    pub fn sources(&self) -> Vec<SourceKind> {
+        match self.cmd {
+            Cmd::RefreshPrices | Cmd::Completion | Cmd::Version | Cmd::Help => Vec::new(),
+            _ if self.all_sources || self.cmd == Cmd::Web => SourceKind::ALL.to_vec(),
+            _ => vec![self.source],
+        }
     }
-    if let Some(tz) = cfg.timezone.as_deref() {
-        let (offset, label) = parse_timezone(tz).map_err(|e| format!("config `timezone`: {e}"))?;
-        o.tz_offset_secs = offset;
-        o.tz_label = label;
-    }
-    if let Some(l) = cfg.locale.as_deref() {
-        o.locale = Some(l.to_string());
-    }
-    if let Some(v) = cfg.no_cost {
-        o.no_cost = v;
-    }
-    if let Some(v) = cfg.compact {
-        o.compact = v;
-    }
-    if let Some(v) = cfg.breakdown {
-        o.breakdown = v;
-    }
-    o.config_log_roots = cfg.log_roots();
-    o.config_prices = cfg.price_overrides();
-    o.config_keys = cfg.keys.clone();
-    Ok(())
 }
 
 /// Rendered `--source` value list, e.g. `claude-code (default), codex`.
@@ -581,11 +559,11 @@ fn apply_config(o: &mut Options, cfg: &crate::config::Config) -> Result<(), Stri
 /// the whole point of the `Source` trait is that adding a provider
 /// touches the provider file and the registry, nothing else.
 fn source_values() -> String {
-    crate::source::SourceKind::ALL
+    SourceKind::ALL
         .iter()
         .map(|&k| {
             let id = crate::source::pick(k).id();
-            if k == crate::source::SourceKind::default() {
+            if k == SourceKind::default() {
                 format!("{id} (default)")
             } else {
                 id.to_owned()
@@ -595,6 +573,8 @@ fn source_values() -> String {
         .join(", ")
 }
 
+/// Every long flag, for the typo hint; [`validate_flag_scopes`] says
+/// which command takes which.
 const KNOWN_FLAGS: &[&str] = &[
     "help",
     "json",
@@ -692,7 +672,9 @@ const FILTER_CMDS: &[Cmd] = &[
     Cmd::Statusline,
 ];
 
-fn validate_flag_scopes(o: &Options) -> Result<(), String> {
+/// Reject flags the command doesn't take. `o` holds only what flags set;
+/// `source` is `--source`, when given.
+fn validate_flag_scopes(o: &Options, source: Option<SourceKind>) -> Result<(), String> {
     // Report-display flags only make sense on daily/monthly/session/blocks.
     let report_flag = |name: &str| -> Result<(), String> {
         if !REPORT_CMDS.contains(&o.cmd) {
@@ -731,7 +713,7 @@ fn validate_flag_scopes(o: &Options) -> Result<(), String> {
         }
         // `--all` already means every provider; naming one too is a
         // contradiction rather than a narrowing.
-        if o.source != crate::source::SourceKind::default() {
+        if source.is_some() {
             return Err("--all reports every provider; drop --source".to_string());
         }
     }
@@ -866,44 +848,21 @@ fn parse_date(s: &str) -> Result<i32, String> {
     Ok(d.signed_duration_since(epoch).num_days() as i32)
 }
 
-/// The system's offset from UTC right now, in seconds east — what
-/// `chrono::Local` reports, read from libc so the binary needn't link
-/// chrono's `clock` feature (see Cargo.toml). `0` if libc can't say.
-#[cfg(unix)]
-fn local_offset_now() -> i32 {
-    // SAFETY: `time(NULL)` only returns a value; `localtime_r` writes
-    // into the `tm` we own and initializes the zone itself.
-    #[allow(unsafe_code)]
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&raw const now, &raw mut tm).is_null() {
-            return 0;
-        }
-        i32::try_from(tm.tm_gmtoff).unwrap_or(0)
-    }
-}
-
-#[cfg(not(unix))]
-fn local_offset_now() -> i32 {
-    chrono::Local::now().offset().local_minus_utc()
-}
-
-// Returns (offset_secs_from_utc, display_label).
+// Returns the zone and its display label.
 //
 // Supported forms: "UTC", "Local", "+HH:MM", "-HH:MM", "+HHMM", "-HHMM".
 // Named IANA zones (e.g. "America/New_York") would require chrono-tz
 // which adds ~1MB of data — out of scope for the lean binary.
-fn parse_timezone(s: &str) -> Result<(i32, String), String> {
+fn parse_timezone(s: &str) -> Result<(Zone, String), String> {
     let t = s.trim();
     if t.eq_ignore_ascii_case("utc") || t == "Z" {
-        return Ok((0, "UTC".to_string()));
+        return Ok((Zone::fixed(0), "UTC".to_string()));
     }
     if t.eq_ignore_ascii_case("local") {
-        let off = local_offset_now();
-        // No inner parens: report titles wrap the label in parens already,
-        // so "Local +02:00" reads as "(Local +02:00)" not "(Local (+02:00))".
-        return Ok((off, format!("Local {}", format_offset(off))));
+        // The label shows today's offset; each timestamp uses its own.
+        let zone = Zone::local();
+        let now = zone.offset_at(chrono::Utc::now().timestamp());
+        return Ok((zone, format!("Local {}", format_offset(now))));
     }
     // ±HH:MM or ±HHMM
     let (sign, rest) = match t.as_bytes().first() {
@@ -933,8 +892,14 @@ fn parse_timezone(s: &str) -> Result<(i32, String), String> {
             "timezone offset out of range {s:?}; expected hours 0-14, minutes 0-59"
         ));
     }
+    // Usage is stored by quarter hour, which every real offset divides.
+    if mins % 15 != 0 {
+        return Err(format!(
+            "timezone offset {s:?} is not a multiple of 15 minutes"
+        ));
+    }
     let off = sign * (hours * 3600 + mins * 60);
-    Ok((off, format_offset(off)))
+    Ok((Zone::fixed(off), format_offset(off)))
 }
 
 fn format_offset(secs: i32) -> String {

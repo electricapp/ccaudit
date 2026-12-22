@@ -3,8 +3,9 @@
 // Everything here is optional and every field has a flag equivalent —
 // the file exists so a preference (timezone, an archive location, a
 // price the shipped table gets wrong) survives between invocations
-// instead of being retyped. Flags always win over the file, so a config
-// can never make a command line mean something other than what it says.
+// instead of being retyped. Flags always win over the file, and a default
+// for a flag the command doesn't take is left alone, so a config can never
+// make a command line mean something other than what it says.
 //
 // Search order, first hit wins:
 //   1. --config PATH
@@ -15,8 +16,9 @@
 // A malformed file is an error, not a warning. Silently ignoring a
 // typo'd price override would report wrong money and look right.
 
-use crate::source::Pricing;
-use serde::Deserialize;
+use crate::source::SourceKind;
+use crate::usage::Pricing;
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -30,7 +32,7 @@ pub struct Config {
 
     /// Default `--source`.
     #[serde(default)]
-    pub source: Option<String>,
+    pub source: Option<SourceKind>,
     /// Default `--timezone`.
     #[serde(default)]
     pub timezone: Option<String>,
@@ -52,9 +54,9 @@ pub struct Config {
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
 
-    /// Per-provider settings, keyed by the `--source` id.
+    /// Per-provider settings, keyed as `--source` is.
     #[serde(default)]
-    pub sources: BTreeMap<String, SourceConfig>,
+    pub sources: BTreeMap<SourceKind, SourceConfig>,
 
     /// Per-model price overrides, keyed on the RAW model name as it
     /// appears in the logs (`claude-opus-4-6-20251205`), not the
@@ -83,14 +85,45 @@ pub struct SourceConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceConfig {
+    #[serde(deserialize_with = "dollars")]
     pub input: f64,
+    #[serde(deserialize_with = "dollars")]
     pub output: f64,
+    #[serde(deserialize_with = "dollars")]
     pub cache_write: f64,
     /// 1-hour cache-write tier. Defaults to `cache_write` for models
     /// that only have the one tier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "maybe_dollars")]
     pub cache_write_1h: Option<f64>,
+    #[serde(deserialize_with = "dollars")]
     pub cache_read: f64,
+}
+
+fn dollars<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let rate = f64::deserialize(d)?;
+    if rate < 0.0 {
+        return Err(serde::de::Error::custom(format!(
+            "a price can't be negative: {rate}"
+        )));
+    }
+    Ok(rate)
+}
+
+fn maybe_dollars<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    dollars(d).map(Some)
+}
+
+/// A directory as the user wrote it, with a leading `~` as their home:
+/// the shell expands one on the command line, but not after `=` or in a
+/// file.
+pub fn expand_home(dir: &str) -> PathBuf {
+    match (dir.strip_prefix('~'), dirs::home_dir()) {
+        (Some(""), Some(home)) => home,
+        (Some(rest), Some(home)) if rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(dir),
+    }
 }
 
 impl PriceConfig {
@@ -149,11 +182,11 @@ pub fn load(explicit: Option<&str>) -> Result<Option<(PathBuf, Config)>, String>
 
 impl Config {
     /// Log-root overrides in the shape `source::set_log_roots` wants.
-    pub fn log_roots(&self) -> Vec<(String, Vec<PathBuf>)> {
+    pub fn log_roots(&self) -> Vec<(SourceKind, Vec<PathBuf>)> {
         self.sources
             .iter()
             .filter(|(_, sc)| !sc.logs_dirs.is_empty())
-            .map(|(id, sc)| (id.clone(), sc.logs_dirs.iter().map(PathBuf::from).collect()))
+            .map(|(&kind, sc)| (kind, sc.logs_dirs.iter().map(|d| expand_home(d)).collect()))
             .collect()
     }
 
@@ -165,12 +198,6 @@ impl Config {
             .collect()
     }
 }
-
-// Cache invalidation lives in `source::cache_path`, which folds
-// `source::price_override_digest` and the configured roots into the
-// cache filename. Costs are baked in at build time, so a changed rate
-// has to land in a differently-named `.db` or the next run reports the
-// old money from a cache that still looks fresh.
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::float_cmp)]
@@ -195,7 +222,7 @@ mod tests {
         // would otherwise reject the file it is meant to help write.
         let c = parse(r#"{"$schema":"https://example.com/s.json","source":"codex"}"#)
             .expect("config with $schema");
-        assert_eq!(c.source.as_deref(), Some("codex"));
+        assert_eq!(c.source, Some(SourceKind::Codex));
     }
 
     #[test]
@@ -246,6 +273,32 @@ mod tests {
                 .expect("config");
         let roots = c.log_roots();
         assert_eq!(roots.len(), 1);
-        assert_eq!(roots.first().expect("one root").0, "claude-code");
+        assert_eq!(roots.first().expect("one root").0, SourceKind::ClaudeCode);
+    }
+
+    #[test]
+    fn sources_take_the_names_the_flag_takes_and_no_others() {
+        let c = parse(r#"{"sources":{"claude":{"logs_dirs":["y"]}}}"#).expect("alias");
+        assert!(c.sources.contains_key(&SourceKind::ClaudeCode));
+        let err = parse(r#"{"sources":{"claud-code":{"logs_dirs":["y"]}}}"#).unwrap_err();
+        assert!(err.contains("unknown source"), "got: {err}");
+    }
+
+    #[test]
+    fn a_negative_price_is_rejected() {
+        let err = parse(
+            r#"{"prices":{"m":{"input":-1.0,"output":2.0,"cache_write":3.0,"cache_read":4.0}}}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("negative"), "got: {err}");
+    }
+
+    #[test]
+    fn a_leading_tilde_is_home() {
+        let home = dirs::home_dir().expect("home");
+        assert_eq!(expand_home("~/logs"), home.join("logs"));
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("/a/~b"), PathBuf::from("/a/~b"));
+        assert_eq!(expand_home("~other/logs"), PathBuf::from("~other/logs"));
     }
 }

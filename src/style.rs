@@ -67,6 +67,12 @@ pub const fn tui(rgb: Rgb) -> ratatui::style::Color {
     ratatui::style::Color::Rgb(rgb.0, rgb.1, rgb.2)
 }
 
+/// Foreground-only style: how the TUI colors nearly all of its text.
+#[cfg(feature = "tui")]
+pub const fn fg(rgb: Rgb) -> ratatui::style::Style {
+    ratatui::style::Style::new().fg(tui(rgb))
+}
+
 /// `#rrggbb` string for embedding in CSS / SVG.
 #[cfg(feature = "web")]
 pub fn css_hex(rgb: Rgb) -> String {

@@ -1,4 +1,5 @@
-use crate::source::Resume;
+use crate::source::{Resume, Source, SourceFile};
+use crate::usage::{ModelUsage, Tokens, Usage};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -15,28 +16,18 @@ pub struct Project {
     pub sessions: Vec<Session>,
     pub total_tokens: u64,
     pub last_active: Option<DateTime<Utc>>,
-    // Pre-aggregated row totals. Computed once in `load_all_projects`
-    // (sessions are immutable thereafter) so the TUI can render the
-    // projects list in O(1) per row instead of summing every session
-    // every redraw.
+    // Sums over `sessions`, which don't change once loaded, so a list of
+    // projects needn't add them up on every redraw.
     pub total_msgs: u64,
     pub total_dur_ms: u64,
     pub total_cost: f64,
 }
 
-// Two storage tiers backing this struct:
-//   - `.bin`  — header (id, summary, first_user_msg, started_at,
-//               turn_count, model, msg_count): everything the projects
-//               list view needs. Tiny per session.
-//   - `.msgs` — the `messages` Vec only. Loaded on demand when the user
-//               opens a session (TUI) or when web `generate` walks for
-//               per-session JSON output.
-//
-// Token totals + per-column costs + ended_at are owned by the canonical
-// aggregation cache (`src/cache/`); `load_all_projects` populates them
-// after load via `cache::per_session_totals`. They live in this struct
-// only as runtime fields so downstream renderers can read them off
-// `&Session` without threading the cache through every call site.
+/// One session: its header, and its messages once asked for.
+///
+/// The per-session cache stores the serialized fields as the header and
+/// `messages` separately. Usage comes from the usage cache, which is where
+/// duplicates are dropped and prices applied.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -55,36 +46,22 @@ pub struct Session {
     #[serde(default)]
     pub cwd: Option<String>,
 
-    // ── Lazy / runtime-populated fields below: not in `.bin` ──
-    /// JSONL file this session was loaded from. Set by
-    /// `load_all_projects` and used by `ensure_messages_loaded` to find
-    /// the matching `.msgs` blob.
+    // ── Not stored with the header ──
+    /// The log this session was read from.
     #[serde(skip)]
     pub file_path: PathBuf,
     /// Empty after a header-only load. Call `ensure_messages_loaded` (or
     /// reparse) before iterating content.
     #[serde(skip)]
     pub messages: Vec<Message>,
-    #[serde(skip)]
-    pub total_input_tokens: u64,
-    #[serde(skip)]
-    pub total_output_tokens: u64,
-    #[serde(skip)]
-    pub total_cache_read: u64,
-    #[serde(skip)]
-    pub total_cache_create: u64,
+    /// Time of the last API call.
     #[serde(skip)]
     pub ended_at: Option<DateTime<Utc>>,
     #[serde(skip)]
-    pub cost: f64,
+    pub usage: Usage,
+    /// `usage` by model, largest cost first.
     #[serde(skip)]
-    pub cost_input: f64,
-    #[serde(skip)]
-    pub cost_output: f64,
-    #[serde(skip)]
-    pub cost_cache_read: f64,
-    #[serde(skip)]
-    pub cost_cache_create: f64,
+    pub by_model: Vec<ModelUsage>,
     /// (mtime, size) captured BEFORE the JSONL was mapped. `save_to_cache`
     /// must stamp the cache with this, not a fresh stat: a live session can
     /// be appended between parse and save, and fingerprinting afterwards
@@ -129,6 +106,30 @@ pub struct TokenUsage {
     pub cache_create_1h: u64,
 }
 
+impl From<Tokens> for TokenUsage {
+    fn from(t: Tokens) -> Self {
+        Self {
+            input: t.input,
+            output: t.output,
+            cache_read: t.cache_read,
+            cache_create: t.cache_write,
+            cache_create_1h: t.cache_write_1h,
+        }
+    }
+}
+
+impl From<TokenUsage> for Tokens {
+    fn from(t: TokenUsage) -> Self {
+        Self {
+            input: t.input,
+            output: t.output,
+            cache_read: t.cache_read,
+            cache_write: t.cache_create,
+            cache_write_1h: t.cache_create_1h,
+        }
+    }
+}
+
 // ── Per-session binary cache (postcard) ──
 //
 // Two files per session under ~/.claude/ccaudit-cache/<hash>.*:
@@ -150,10 +151,6 @@ pub struct TokenUsage {
 // `.meta` is the commit point. Writers update `.msgs` first and replace
 // `.meta` last, by rename, holding the entry's lock throughout; readers
 // take no lock and trust only what `.meta` vouches for.
-//
-// A build before the chunks wrote `LEGACY_CACHE_VERSION` entries: the
-// header in a third file, `.bin`, and a single-chunk `.msgs`. Those
-// still read; the next write replaces them.
 
 fn cache_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude").join("ccaudit-cache"))
@@ -181,19 +178,9 @@ fn cache_key(path: &Path) -> String {
 // on-disk encoding changes, or the parser changes what a Session
 // contains — invalidation is fingerprint-based, so a stale blob would
 // otherwise stay "fresh" forever.
-const CACHE_VERSION: u8 = 2;
+const CACHE_VERSION: u8 = 3;
 
-/// Entries whose `.meta` gives only the byte length of a chunked `.msgs`:
-/// no segments, no lineage. Read, never written.
-const CHUNKED_V1_CACHE_VERSION: u8 = 1;
-
-/// Entries written before `.msgs` held chunks: same header and message
-/// shapes, header in `.bin`, one chunk, no resume point. Read, never
-/// written. A build that only knows this version rejects the others, so
-/// it can't mistake a chunked `.msgs` for its first chunk.
-const LEGACY_CACHE_VERSION: u8 = 0;
-
-/// The head of every `.meta`, every version.
+/// The head of every `.meta`, whatever its version.
 #[derive(Serialize, Deserialize)]
 struct CacheMeta {
     version: u8,
@@ -201,8 +188,7 @@ struct CacheMeta {
     size: u64,
 }
 
-/// What follows [`CacheMeta`] in a [`CACHE_VERSION`] `.meta`, ahead of
-/// the header.
+/// What follows [`CacheMeta`], ahead of the header.
 #[derive(Serialize, Deserialize, Clone)]
 struct CacheMetaExt {
     /// `(offset, tail_hash)` of the [`Resume`] the cached parse ended
@@ -226,13 +212,6 @@ impl CacheMetaExt {
     }
 }
 
-/// [`CacheMetaExt`] as [`CHUNKED_V1_CACHE_VERSION`] wrote it.
-#[derive(Deserialize)]
-struct CacheMetaExtV1 {
-    msgs_len: u64,
-    resume: Option<(u64, u64)>,
-}
-
 /// A lineage for a `.msgs` just rewritten whole.
 fn new_lineage() -> u64 {
     let nanos = std::time::SystemTime::now()
@@ -244,34 +223,17 @@ fn new_lineage() -> u64 {
 /// One entry's `.meta`, decoded.
 struct Entry {
     fingerprint: (u64, u64),
-    /// `None` for a legacy entry.
-    ext: Option<CacheMetaExt>,
-    /// `None` for a legacy entry, whose header is in `.bin`.
-    header: Option<Session>,
+    ext: CacheMetaExt,
+    header: Session,
 }
 
 fn read_entry(dir: &Path, key: &str) -> Option<Entry> {
     let bytes = fs::read(dir.join(format!("{key}.meta"))).ok()?;
     let (meta, rest): (CacheMeta, &[u8]) = postcard::take_from_bytes(&bytes).ok()?;
-    let (ext, header) = match meta.version {
-        CACHE_VERSION => {
-            let (ext, header): (CacheMetaExt, Session) = postcard::from_bytes(rest).ok()?;
-            (Some(ext), Some(header))
-        }
-        CHUNKED_V1_CACHE_VERSION => {
-            let (v1, header): (CacheMetaExtV1, Session) = postcard::from_bytes(rest).ok()?;
-            // One segment for everything; lineage unknown, so 0 — a
-            // reader can't take it to continue anything it saw before.
-            let ext = CacheMetaExt {
-                resume: v1.resume,
-                segments: vec![(v1.msgs_len, header.msg_count)],
-                lineage: 0,
-            };
-            (Some(ext), Some(header))
-        }
-        LEGACY_CACHE_VERSION => (None, None),
-        _ => return None,
-    };
+    if meta.version != CACHE_VERSION {
+        return None;
+    }
+    let (ext, header) = postcard::from_bytes(rest).ok()?;
     Some(Entry {
         fingerprint: (meta.mtime_secs, meta.size),
         ext,
@@ -280,30 +242,22 @@ fn read_entry(dir: &Path, key: &str) -> Option<Entry> {
 }
 
 impl Entry {
-    /// The header, from `.meta` or, for a legacy entry, `.bin`.
-    fn header(&mut self, dir: &Path, key: &str) -> Option<Session> {
-        if let Some(h) = self.header.take() {
-            return Some(h);
-        }
-        let bytes = fs::read(dir.join(format!("{key}.bin"))).ok()?;
-        postcard::from_bytes(&bytes).ok()
-    }
-
     /// The messages, every chunk the entry covers.
     fn messages(&self, dir: &Path, key: &str) -> Option<Vec<Message>> {
         let bytes = fs::read(dir.join(format!("{key}.msgs"))).ok()?;
-        let covered = match &self.ext {
-            Some(ext) => bytes.get(..usize::try_from(ext.msgs_len()).ok()?)?,
-            None => bytes.as_slice(),
-        };
-        decode_msg_chunks(covered)
+        // A writer replacing the messages whole retires the `.meta` first,
+        // so one still of this lineage means the bytes just read are too.
+        if read_entry(dir, key)?.ext.lineage != self.ext.lineage {
+            return None;
+        }
+        decode_msg_chunks(bytes.get(..usize::try_from(self.ext.msgs_len()).ok()?)?)
     }
 
     /// Messages `start..`, reading `.msgs` from the segment holding
     /// message `start` rather than from the top.
     fn messages_from(&self, dir: &Path, key: &str, start: u32) -> Option<Vec<Message>> {
         use std::io::{Read as _, Seek as _, SeekFrom};
-        let ext = self.ext.as_ref()?;
+        let ext = &self.ext;
         let total = ext.segments.last().map_or(0, |&(_, n)| n);
         if start >= total {
             return (start == total).then(Vec::new);
@@ -350,8 +304,9 @@ fn decode_msg_chunks(data: &[u8]) -> Option<Vec<Message>> {
 fn try_load_cached_header(path: &Path, fingerprint: (u64, u64)) -> Option<Session> {
     let dir = cache_dir()?;
     let key = cache_key(path);
-    let mut entry = read_entry(&dir, &key).filter(|e| e.fingerprint == fingerprint)?;
-    let mut session = entry.header(&dir, &key)?;
+    let mut session = read_entry(&dir, &key)
+        .filter(|e| e.fingerprint == fingerprint)?
+        .header;
     // The header skips this field; fill it from the fingerprint just
     // verified so callers (web generate's incremental stamp) don't have
     // to re-stat.
@@ -368,23 +323,14 @@ fn try_load_cached_header(path: &Path, fingerprint: (u64, u64)) -> Option<Sessio
 pub fn try_load_cached_full(path: &Path) -> Option<Session> {
     let dir = cache_dir()?;
     let key = cache_key(path);
-    let (mut entry, fingerprint) = read_fresh_entry(&dir, &key, path)?;
-    let mut session = entry.header(&dir, &key)?;
-    session.messages = entry.messages(&dir, &key)?;
+    let (entry, fingerprint) = read_fresh_entry(&dir, &key, path)?;
+    let messages = entry.messages(&dir, &key)?;
+    let mut session = entry.header;
+    session.messages = messages;
     // The fingerprint this entry was just verified fresh against — also
     // exactly the bytes the cached parse covered (see `resume_at_end`).
     session.fingerprint = Some(fingerprint);
     Some(session)
-}
-
-/// Save a freshly-parsed session to the per-session cache, with the
-/// resume point its parse returned.
-///
-/// Public so the source-trait implementations can persist what they
-/// just parsed, letting subsequent `load_all_projects` cache lookups
-/// skip the work.
-pub fn save_session_to_cache(path: &Path, session: &Session, resume: Option<Resume>) {
-    save_to_cache(path, session, resume);
 }
 
 /// Lazy-load the messages blob for `path`. Returns None if the cache
@@ -393,15 +339,13 @@ pub fn load_messages_for(path: &Path) -> Option<Vec<Message>> {
     load_messages_with_lineage(path).map(|(messages, _)| messages)
 }
 
-/// [`load_messages_for`], plus the entry's lineage (0 when it has
-/// none), for a later [`load_messages_since`] to read only what was
+/// [`load_messages_for`], plus the entry's lineage, for a later [`load_messages_since`] to read only what was
 /// added.
 pub fn load_messages_with_lineage(path: &Path) -> Option<(Vec<Message>, u64)> {
     let dir = cache_dir()?;
     let key = cache_key(path);
     let (entry, _) = read_fresh_entry(&dir, &key, path)?;
-    let lineage = entry.ext.as_ref().map_or(0, |ext| ext.lineage);
-    Some((entry.messages(&dir, &key)?, lineage))
+    Some((entry.messages(&dir, &key)?, entry.ext.lineage))
 }
 
 /// Messages `start..` of the fresh entry for `path`, if it is still of
@@ -417,7 +361,7 @@ pub fn load_messages_since(path: &Path, lineage: u64, start: u32) -> Option<Vec<
     let dir = cache_dir()?;
     let key = cache_key(path);
     let (entry, _) = read_fresh_entry(&dir, &key, path)?;
-    if entry.ext.as_ref()?.lineage != lineage {
+    if entry.ext.lineage != lineage {
         return None;
     }
     entry.messages_from(&dir, &key, start)
@@ -427,11 +371,7 @@ pub fn load_messages_since(path: &Path, lineage: u64, start: u32) -> Option<Vec<
 ///
 /// Falls back to re-reading the provider's log when the per-session
 /// cache is missing or stale; `false` means even that produced nothing.
-pub fn ensure_messages_loaded<S: crate::source::Source + ?Sized>(
-    source: &S,
-    session: &mut Session,
-    path: &Path,
-) -> bool {
+pub fn ensure_messages_loaded(source: &dyn Source, session: &mut Session, path: &Path) -> bool {
     if !session.messages.is_empty() {
         return true;
     }
@@ -475,19 +415,6 @@ impl EntryLock {
     }
 }
 
-/// Write `bytes` to `path` by renaming a finished temp file over it, so
-/// a reader sees the old contents or the new, never part of either.
-fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp.{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
 fn write_meta(
     dir: &Path,
     key: &str,
@@ -501,10 +428,12 @@ fn write_meta(
         size: fingerprint.1,
     };
     let bytes = postcard::to_allocvec(&(meta, ext, header)).ok()?;
-    write_replacing(&dir.join(format!("{key}.meta")), &bytes).ok()
+    crate::fsutil::replace_file(&dir.join(format!("{key}.meta")), &bytes).ok()
 }
 
-fn save_to_cache(path: &Path, session: &Session, resume: Option<Resume>) {
+/// Save a freshly parsed session, with the resume point its parse
+/// returned. Best effort: without an entry the next run parses again.
+pub fn save_session_to_cache(path: &Path, session: &Session, resume: Option<Resume>) {
     let _ = try_save_to_cache(path, session, resume);
 }
 
@@ -532,9 +461,7 @@ fn try_save_to_cache(path: &Path, session: &Session, resume: Option<Resume>) -> 
         segments: vec![(msgs.len() as u64, session.msg_count)],
         lineage: new_lineage(),
     };
-    write_meta(&dir, &key, fingerprint, &ext, session)?;
-    let _ = fs::remove_file(dir.join(format!("{key}.bin")));
-    Some(())
+    write_meta(&dir, &key, fingerprint, &ext, session)
 }
 
 /// Bring a stale per-session entry for `path` up to date from only the
@@ -544,35 +471,29 @@ fn try_save_to_cache(path: &Path, session: &Session, resume: Option<Resume>) -> 
 /// The tail's messages go on the end of `.msgs` as one more chunk, and
 /// its header fields fold in by the rules a whole-file parse applies
 /// (see [`merge_tail`]). `None` when there is nothing to extend — no
-/// entry, a legacy one, one that ended mid-line — when the log no longer
+/// entry, or one that ended mid-line — when the log no longer
 /// extends what the entry parsed, or when `source` can't parse tails;
 /// the caller then parses the whole file.
-fn try_extend_cached<S: crate::source::Source + ?Sized>(
-    source: &S,
-    path: &Path,
-) -> Option<Session> {
+fn try_extend_cached(source: &dyn Source, path: &Path) -> Option<Session> {
     let dir = cache_dir()?;
     let key = cache_key(path);
     // Check before locking: most misses are new logs with no entry.
-    let _ = read_entry(&dir, &key)?.ext?.resume?;
+    let _ = read_entry(&dir, &key)?.ext.resume?;
     let mut lock = EntryLock::acquire(&dir, &key)?;
-    let mut entry = read_entry(&dir, &key)?;
+    let Entry {
+        fingerprint: cached,
+        mut ext,
+        mut header,
+    } = read_entry(&dir, &key)?;
     // Before the tail is read, as for a whole-file parse.
     let fingerprint = file_fingerprint(path)?;
-    let mut header = entry.header(&dir, &key)?;
-    if entry.fingerprint == fingerprint {
+    if cached == fingerprint {
         // Another run brought it up to date while we waited for the lock.
         header.fingerprint = Some(fingerprint);
         return Some(header);
     }
-    let mut ext = entry.ext?;
     let (offset, tail_hash) = ext.resume?;
-    let prev = Resume {
-        offset,
-        tail_hash,
-        flags: 0,
-    };
-    let (tail, resume) = source.parse_messages_tail(path, prev)?;
+    let (tail, resume) = source.parse_messages_tail(path, Resume { offset, tail_hash })?;
     if !tail.messages.is_empty() {
         let chunk = postcard::to_allocvec(&tail.messages).ok()?;
         let at = ext.msgs_len();
@@ -582,11 +503,6 @@ fn try_extend_cached<S: crate::source::Source + ?Sized>(
     }
     merge_tail(&mut header, &tail);
     ext.resume = resume.map(|r| (r.offset, r.tail_hash));
-    // An entry read from an older format has no lineage; it gets one
-    // now, and keeps it for as long as it only grows.
-    if ext.lineage == 0 {
-        ext.lineage = new_lineage();
-    }
     write_meta(&dir, &key, fingerprint, &ext, &header)?;
     header.fingerprint = Some(fingerprint);
     Some(header)
@@ -624,11 +540,7 @@ fn read_header_snapshot(path: &Path) -> FxHashMap<u64, ((u64, u64), Session)> {
         .collect()
 }
 
-fn write_header_snapshot(
-    path: &Path,
-    files: &[crate::source::SourceFile],
-    headers: &[Option<Session>],
-) {
+fn write_header_snapshot(path: &Path, files: &[SourceFile], headers: &[Option<Session>]) {
     let entries = files
         .iter()
         .zip(headers)
@@ -642,7 +554,7 @@ fn write_header_snapshot(
         entries,
     };
     if let Ok(bytes) = postcard::to_allocvec(&snapshot) {
-        let _ = write_replacing(path, &bytes);
+        let _ = crate::fsutil::replace_file(path, &bytes);
     }
 }
 
@@ -652,9 +564,7 @@ fn write_header_snapshot(
 /// `first_user_msg`, `model` and `cwd`, the last for `summary`, and
 /// counts add.
 fn merge_tail(head: &mut Session, tail: &Session) {
-    if head.msg_count == 0 {
-        head.started_at = tail.started_at;
-    }
+    head.started_at = head.started_at.or(tail.started_at);
     if head.first_user_msg.is_none() {
         head.first_user_msg.clone_from(&tail.first_user_msg);
     }
@@ -1066,19 +976,9 @@ struct SessionBuilder {
     messages: Vec<Message>,
     summary: Option<String>,
     first_user_msg: Option<String>,
-    total_input: u64,
-    total_output: u64,
-    total_cache_read: u64,
-    total_cache_create: u64,
     model: Option<String>,
     turn_count: usize,
     cwd: Option<String>,
-    // FNV hash of the last assistant line's message_id whose usage was
-    // added to the totals. Messages streamed as several JSONL lines repeat
-    // the same id and usage on each line; counting every line would
-    // double/triple the totals (`to_parsed_session` coalesces by the same
-    // consecutive-id rule).
-    last_usage_id_hash: Option<u64>,
 }
 
 impl SessionBuilder {
@@ -1090,14 +990,9 @@ impl SessionBuilder {
             messages: Vec::with_capacity(line_estimate * 13 / 10),
             summary: None,
             first_user_msg: None,
-            total_input: 0,
-            total_output: 0,
-            total_cache_read: 0,
-            total_cache_create: 0,
             model: None,
             turn_count: 0,
             cwd: None,
-            last_usage_id_hash: None,
         }
     }
 
@@ -1146,25 +1041,9 @@ impl SessionBuilder {
                 if self.model.is_none() {
                     self.model.clone_from(&msg_model);
                 }
-                // Add usage once per API call, not once per JSONL line:
-                // consecutive lines sharing a message_id are one streamed
-                // message with the usage repeated on each line.
-                let id_hash = message_id
-                    .as_deref()
-                    .map(|id| crate::source::fnv1a(id.as_bytes()));
-                let is_repeat = id_hash.is_some() && id_hash == self.last_usage_id_hash;
-                if let Some(ref t) = tokens {
-                    if !is_repeat {
-                        self.total_input += t.input;
-                        self.total_output += t.output;
-                        self.total_cache_read += t.cache_read;
-                        self.total_cache_create += t.cache_create;
-                    }
-                }
-                self.last_usage_id_hash = id_hash;
                 // Keep tool_use parts even when their rendered input is
                 // empty (unmodeled tools) — dropping them drops the
-                // line's token usage from `to_parsed_session` entirely.
+                // line's token usage from the reports entirely.
                 // Id-less lines get usage on the FIRST part only, since
                 // downstream dedup can't coalesce parts without an id.
                 let mut usage_left = tokens;
@@ -1202,8 +1081,7 @@ impl SessionBuilder {
                 }
                 // A line whose blocks are all unmodeled (redacted_thinking,
                 // image-only, server tools) still bills tokens — record an
-                // empty placeholder so the usage survives into
-                // `to_parsed_session` instead of vanishing from aggregates.
+                // empty placeholder so the usage still reaches the reports.
                 if !pushed_any && tokens.is_some() {
                     self.messages.push(Message {
                         timestamp: ts,
@@ -1250,27 +1128,14 @@ pub(crate) fn truncated_copy(s: &str, max_bytes: usize) -> String {
     out
 }
 
-/// Parse a session, treating a readable file with no messages as `None`.
-///
-/// The TUI/web project tree uses this so contentless sessions don't
-/// clutter listings. The cache layer must use `parse_session_allow_empty`
-/// instead — see the `Source::parse_session` contract.
+/// Parse a whole log. A readable one with nothing in it is an empty
+/// `Session`, not `None` — see the [`Source::parse_session`] contract.
 pub fn parse_session(path: &Path) -> Option<Session> {
-    parse_session_allow_empty(path).filter(|s| !s.messages.is_empty())
-}
-
-/// Like `parse_session`, but a readable file with zero parseable messages
-/// yields `Some(empty Session)` rather than `None`.
-///
-/// The aggregation cache validates by matching its session count against
-/// the scanned-file count, so returning `None` for a file that keeps
-/// being scanned would force a full rebuild on every run.
-pub fn parse_session_allow_empty(path: &Path) -> Option<Session> {
     parse_session_resumable(path).map(|(s, _)| s)
 }
 
-/// [`parse_session_allow_empty`], plus where an append can resume (see
-/// [`parse_session_tail`]), with `flags` left 0 for the provider.
+/// [`parse_session`], plus where an append can resume (see
+/// [`parse_session_tail`]).
 ///
 /// The resume point is `None` when the file is empty or ends in a line
 /// that parsed without its newline — one a later append might still be
@@ -1318,7 +1183,7 @@ pub fn parse_session_tail(path: &Path, prev: Resume) -> Option<(Session, Option<
 
 /// The resume point for a session loaded from a per-session cache entry
 /// that is fresh at `size` bytes: `size` itself, when the file ends in a
-/// newline. `flags` left 0, as for [`parse_session_resumable`].
+/// newline.
 ///
 /// A fresh entry means the cached parse read exactly `size` bytes — its
 /// fingerprint was taken before the file was opened, and the file can
@@ -1334,7 +1199,6 @@ pub fn resume_at_end(path: &Path, size: u64) -> Option<Resume> {
     Some(Resume {
         offset: size,
         tail_hash: window_hash_at(&file, size)?,
-        flags: 0,
     })
 }
 
@@ -1368,10 +1232,9 @@ fn read_at(file: &fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> 
 }
 
 /// `fnv1a` of the [`crate::source::RESUME_WINDOW`] bytes of `file` ending
-/// at `offset` — [`crate::source::resume_window_hash`] without holding
-/// the file in memory. `None` when `offset` is past the end.
+/// at `offset`. `None` when `offset` is past the end.
 fn window_hash_at(file: &fs::File, offset: u64) -> Option<u64> {
-    let lo = offset.saturating_sub(crate::source::RESUME_WINDOW as u64);
+    let lo = offset.saturating_sub(crate::source::RESUME_WINDOW);
     let mut buf = vec![0u8; usize::try_from(offset - lo).ok()?];
     read_at(file, &mut buf, lo).ok()?;
     Some(crate::source::fnv1a(&buf))
@@ -1404,7 +1267,6 @@ fn resume_after(file: &fs::File, stop: Stop) -> Option<Resume> {
     Some(Resume {
         offset,
         tail_hash: window_hash_at(file, offset)?,
-        flags: 0,
     })
 }
 
@@ -1577,116 +1439,103 @@ fn parse_lines(data: &[u8], b: &mut SessionBuilder) -> Option<usize> {
 }
 
 fn build_session(path: &Path, b: SessionBuilder, fingerprint: Option<(u64, u64)>) -> Session {
-    let SessionBuilder {
-        messages,
-        summary,
-        first_user_msg,
-        total_input,
-        total_output,
-        total_cache_read,
-        total_cache_create,
-        model,
-        turn_count,
-        cwd,
-        ..
-    } = b;
-
-    let started_at = messages.first().and_then(|m| m.timestamp);
-    let ended_at = messages.last().and_then(|m| m.timestamp);
-
-    let id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown")
-        .to_string();
-
-    let msg_count = u32::try_from(messages.len()).unwrap_or(u32::MAX);
-
     Session {
-        id,
+        id: path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_owned(),
         file_path: path.to_path_buf(),
-        messages,
-        summary,
-        first_user_msg,
-        msg_count,
-        cwd,
-        total_input_tokens: total_input,
-        total_output_tokens: total_output,
-        total_cache_read,
-        total_cache_create,
-        started_at,
-        ended_at,
-        turn_count,
-        model,
-        cost: 0.0,
-        cost_input: 0.0,
-        cost_output: 0.0,
-        cost_cache_read: 0.0,
-        cost_cache_create: 0.0,
+        started_at: b.messages.iter().find_map(|m| m.timestamp),
+        msg_count: u32::try_from(b.messages.len()).unwrap_or(u32::MAX),
+        messages: b.messages,
+        summary: b.summary,
+        first_user_msg: b.first_user_msg,
+        cwd: b.cwd,
+        turn_count: b.turn_count,
+        model: b.model,
         fingerprint,
+        ..Session::default()
     }
 }
 
-// ── Top-level loader (TUI/web/--json) ──
-//
-// Builds the Project/Session tree with header-only sessions: per-row
-// metadata + canonical token/cost totals, no message content. Callers
-// that need messages (TUI session view, web per-session JSON gen) lazy-
-// load via `ensure_messages_loaded`.
-//
-// Cost/token figures come from `cache::per_session_totals` (the same
-// canonical pipeline `daily`/`session`/web-rollup use), so this path
-// agrees with the CLI usage reports to the cent.
+// ── Sessions by project (TUI and web) ──
 
-// With CCAUDIT_PROF set, prints a one-line cache hit/miss summary to
-// stderr so the user can tell cold runs from warm ones. Silent otherwise
-// to keep TUI/web invocations clean.
-pub fn load_all_projects<S: crate::source::Source + ?Sized>(source: &S) -> Vec<Project> {
-    load_all_projects_with_cache(source).0
+/// Every session of `source`, grouped by project, with headers and usage
+/// but no messages; [`ensure_messages_loaded`] fetches those.
+pub fn load_all_projects(source: &dyn Source) -> Vec<Project> {
+    load_projects(source, &mut crate::cache::load(source))
 }
 
-/// `load_all_projects`, also handing back the aggregation cache it built
-/// internally — callers that need both (the web generator) would
-/// otherwise pay a second full scan + validate pass.
-#[allow(clippy::print_stderr)]
-pub fn load_all_projects_with_cache<S: crate::source::Source + ?Sized>(
-    source: &S,
-) -> (Vec<Project>, crate::cache::LoadedCache) {
-    // One scan_sources() pass covers both this file list and the cache
-    // load below (and gets the darwin bulk-scan path for free).
-    let files = source.scan_sources();
-    if files.is_empty() {
-        return (vec![], crate::cache::load(source));
-    }
+/// [`load_all_projects`] from a cache already loaded. Projects and usage
+/// are the cache's own, so they are the ones the reports show. With
+/// `CCAUDIT_PROF`, says on stderr how many headers were cached.
+pub fn load_projects(source: &dyn Source, cache: &mut crate::cache::LoadedCache) -> Vec<Project> {
+    let files = cache.files(source).to_vec();
+    let headers = load_headers(source, &files);
+    let row_of: FxHashMap<u64, usize> = cache
+        .sessions()
+        .iter()
+        .enumerate()
+        .map(|(row, s)| (s.path_hash, row))
+        .collect();
 
-    // Canonical aggregation cache — owns token/cost totals + last-active
-    // timestamps. Handles its own incremental rebuild from JSONL.
-    let cache = crate::cache::load(source);
-    let totals = crate::cache::per_session_totals(&cache, source);
-
-    struct ParsedFile {
-        /// Provider-supplied grouping key — see `Source::project_key`.
-        bucket: String,
-        path_hash: u64,
-        session: Session,
-    }
-    // A session ready to list, or `None` for one with nothing to show:
-    // contentless sessions live in the cache (the aggregation layer
-    // needs their count) but aren't listed.
-    let listed = |src: &crate::source::SourceFile, mut session: Session| {
-        if session.msg_count == 0 {
-            return None;
+    let mut by_project: Vec<Vec<Session>> = vec![Vec::new(); cache.projects.len()];
+    for (header, file) in headers.into_iter().zip(files) {
+        // A log with no messages has nothing to show.
+        let Some(mut session) = header.filter(|h| h.msg_count > 0) else {
+            continue;
+        };
+        let Some(&row) = row_of.get(&file.path_hash) else {
+            continue;
+        };
+        session.file_path = file.path;
+        session.by_model = cache.session_usage(row, source);
+        for m in &session.by_model {
+            session.usage += m.usage;
         }
-        // Header only: consumers that need the messages re-read `.msgs`.
-        session.messages = Vec::new();
-        session.file_path.clone_from(&src.path);
-        Some(ParsedFile {
-            bucket: source.project_key(&src.path, session.cwd.as_deref()),
-            path_hash: src.path_hash,
-            session,
-        })
-    };
+        if session.usage.calls > 0 {
+            session.ended_at = DateTime::from_timestamp(session.usage.last_ts, 0);
+        }
+        let project = cache.sessions().get(row).map(|s| usize::from(s.project_id));
+        if let Some(sessions) = project.and_then(|p| by_project.get_mut(p)) {
+            sessions.push(session);
+        }
+    }
 
+    let mut projects: Vec<Project> = cache
+        .projects
+        .iter()
+        .zip(by_project)
+        .filter(|(_, sessions)| !sessions.is_empty())
+        .map(|(name, sessions)| Project::new(name.clone(), sessions))
+        .collect();
+    projects.sort_by_key(|p| std::cmp::Reverse(p.last_active));
+    projects
+}
+
+impl Project {
+    fn new(name: String, mut sessions: Vec<Session>) -> Self {
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.started_at));
+        let duration_ms = |s: &Session| {
+            let ms = (s.ended_at? - s.started_at?).num_milliseconds();
+            u64::try_from(ms).ok()
+        };
+        Self {
+            name,
+            total_tokens: sessions.iter().map(|s| s.usage.tokens.total()).sum(),
+            last_active: sessions.iter().filter_map(|s| s.ended_at).max(),
+            total_msgs: sessions.iter().map(|s| u64::from(s.msg_count)).sum(),
+            total_dur_ms: sessions.iter().filter_map(duration_ms).sum(),
+            total_cost: sessions.iter().map(|s| s.usage.cost.total()).sum(),
+            sessions,
+        }
+    }
+}
+
+/// Each log's header, without its messages.
+#[allow(clippy::print_stderr)]
+fn load_headers(source: &dyn Source, files: &[SourceFile]) -> Vec<Option<Session>> {
     // First the cheap paths: the header snapshot, a fresh entry's
     // header, then an entry extended by the lines its log gained. What's
     // left needs a whole parse, which the next step announces when it's
@@ -1740,7 +1589,7 @@ pub fn load_all_projects_with_cache<S: crate::source::Source + ?Sized>(
 
     let (whole, whole_bytes) = steps
         .iter()
-        .zip(&files)
+        .zip(files)
         .filter(|(step, _)| matches!(step, Step::Whole))
         .fold((0, 0), |(n, bytes), (_, src)| (n + 1, bytes + src.size));
     crate::cache::announce_indexing(whole, whole_bytes);
@@ -1754,7 +1603,7 @@ pub fn load_all_projects_with_cache<S: crate::source::Source + ?Sized>(
                 // Save before dropping the messages, so the next run
                 // takes one of the cheap paths above.
                 let (mut session, resume) = source.parse_messages_resumable(&src.path)?;
-                save_to_cache(&src.path, &session, resume);
+                save_session_to_cache(&src.path, &session, resume);
                 session.messages = Vec::new();
                 Some(session)
             }
@@ -1766,7 +1615,7 @@ pub fn load_all_projects_with_cache<S: crate::source::Source + ?Sized>(
     let snapshot_hits = snapshot_hits.load(Ordering::Relaxed);
     if snapshot_hits != files.len() || snapshot_len != files.len() {
         if let Some(path) = snapshot_path.as_deref() {
-            write_header_snapshot(path, &files, &headers);
+            write_header_snapshot(path, files, &headers);
         }
     }
 
@@ -1778,83 +1627,7 @@ pub fn load_all_projects_with_cache<S: crate::source::Source + ?Sized>(
             whole_bytes >> 20
         );
     }
-
-    let parsed: Vec<ParsedFile> = headers
-        .into_iter()
-        .zip(&files)
-        .filter_map(|(header, src)| listed(src, header?))
-        .collect();
-
-    let mut parsed = parsed;
-    for p in &mut parsed {
-        if let Some(t) = totals.get(&p.path_hash) {
-            let session = &mut p.session;
-            session.total_input_tokens = t.input;
-            session.total_output_tokens = t.output;
-            session.total_cache_read = t.cache_read;
-            session.total_cache_create = t.cache_create;
-            session.cost = t.cost;
-            session.cost_input = t.cost_input;
-            session.cost_output = t.cost_output;
-            session.cost_cache_read = t.cost_cache_read;
-            session.cost_cache_create = t.cost_cache_create;
-            // ended_at = last billable line ts (canonical "last active").
-            if t.last_ts > 0 {
-                session.ended_at = DateTime::from_timestamp(t.last_ts, 0);
-            }
-        }
-    }
-
-    let mut project_map: FxHashMap<String, Vec<Session>> = FxHashMap::default();
-    for p in parsed {
-        project_map.entry(p.bucket).or_default().push(p.session);
-    }
-
-    let mut projects: Vec<Project> = project_map
-        .into_iter()
-        .map(|(bucket, mut sessions)| {
-            sessions.sort_by_key(|s| std::cmp::Reverse(s.started_at));
-            // Prefer the unambiguous cwd recorded inside any session in this
-            // project dir — the dash-encoded dir name loses real hyphens.
-            let pretty_name = if let Some(c) = sessions.iter().find_map(|s| s.cwd.as_deref()) {
-                crate::source::prettify_cwd(c)
-            } else {
-                let name = Path::new(&bucket)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown");
-                crate::source::claude_code::prettify_project_name(name)
-            };
-
-            // All four token columns — `Session::total_tokens()` uses the
-            // same sum, and every renderer (CLI, TUI, web JS) treats
-            // "total tokens" as input + output + cache read + cache create.
-            let total_tokens: u64 = sessions.iter().map(Session::total_tokens).sum();
-            let last_active = sessions.iter().filter_map(|s| s.ended_at).max();
-            let total_msgs: u64 = sessions.iter().map(|s| u64::from(s.msg_count)).sum();
-            let total_dur_ms: u64 = sessions
-                .iter()
-                .filter_map(|s| match (s.started_at, s.ended_at) {
-                    (Some(a), Some(b)) if b > a => Some((b - a).num_milliseconds().max(0) as u64),
-                    _ => None,
-                })
-                .sum();
-            let total_cost: f64 = sessions.iter().map(|s| s.cost).sum();
-
-            Project {
-                name: pretty_name,
-                sessions,
-                total_tokens,
-                last_active,
-                total_msgs,
-                total_dur_ms,
-                total_cost,
-            }
-        })
-        .collect();
-
-    projects.sort_by_key(|p| std::cmp::Reverse(p.last_active));
-    (projects, cache)
+    headers
 }
 
 impl Session {
@@ -1870,13 +1643,6 @@ impl Session {
         } else {
             &self.id
         }
-    }
-
-    pub const fn total_tokens(&self) -> u64 {
-        self.total_input_tokens
-            + self.total_output_tokens
-            + self.total_cache_read
-            + self.total_cache_create
     }
 }
 

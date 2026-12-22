@@ -7,7 +7,7 @@
 //
 // Sorted by key — `prices::builtin_price` binary-searches it.
 
-use super::Pricing;
+use crate::usage::Pricing;
 
 #[rustfmt::skip]
 pub static BUILTIN: &[(&str, Pricing)] = &[

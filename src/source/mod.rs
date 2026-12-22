@@ -5,102 +5,61 @@
 // `Source` trait hides all of that from the cache + aggregation + report
 // layers so they stay provider-agnostic.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use crate::usage::{Pricing, Tokens};
+use chrono::NaiveDate;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 pub mod claude_code;
 pub mod codex;
 pub mod price_table;
 pub mod prices;
 
-#[cfg(target_os = "macos")]
-pub mod bulk_scan_darwin;
 #[cfg(unix)]
 mod scan_unix;
 
 // ── Canonical records ──
-// These are what every layer above `source` sees. Providers produce
-// them; cache/agg/report consume them.
+// What every layer above `source` sees. Providers produce them.
 
+/// One log's usage, or that of the lines a log gained.
+#[derive(Default)]
 pub struct ParsedSession {
-    pub path_hash: u64,
-    pub mtime: u64,
-    pub size: u64,
-    pub started_at: Option<DateTime<Utc>>,
-    pub session_model: Option<String>,
-    pub display_name: String,
-    pub session_id: String,
-    /// Some("foo/bar") when the provider groups sessions by project
-    /// (Claude Code derives this from the logs directory name); None
-    /// for providers that don't have a project concept (Codex stores
-    /// everything under a flat `~/.codex/sessions/`).
-    pub project_name: Option<String>,
+    /// Unix seconds of the first message that carries a timestamp.
+    pub started_ts: Option<i64>,
+    /// First model named; stands in for calls that name none.
+    pub model: Option<String>,
+    /// First working directory recorded.
+    pub cwd: Option<String>,
     pub lines: Vec<ParsedLine>,
-    pub ts_unix: Vec<i64>,
-    /// Where [`Source::parse_appended`] can pick this session back up
-    /// once its log grows. `None` when the provider can't resume it, or
-    /// the parse ended on a line that may still be mid-write.
+    /// Where [`Source::parse_appended`] can pick this log back up once it
+    /// grows. `None` when the provider can't resume it, or the parse ended
+    /// on a line that may still be mid-write.
     pub resume: Option<Resume>,
 }
 
-/// A point in an append-only log up to which a [`ParsedSession`] already
-/// accounts for every byte.
+/// One log line that reports usage.
+pub struct ParsedLine {
+    pub ts: i64,
+    /// Equal for lines describing the same API call, in any log.
+    pub msg_id_hash: Option<u64>,
+    pub model: Option<String>,
+    pub tokens: Tokens,
+}
+
+/// A point in an append-only log up to which everything is accounted for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resume {
-    /// Byte offset just past the last line consumed.
+    /// Byte offset just past the last line consumed; never 0.
     pub offset: u64,
     /// `fnv1a` of the [`RESUME_WINDOW`] bytes ending at `offset`. A
     /// mismatch means the file was rewritten, not appended to.
     pub tail_hash: u64,
-    /// Provider-defined parse state the appended lines are merged
-    /// against (Claude Code: which first-wins fields are already set).
-    pub flags: u32,
 }
 
 /// Bytes before a resume offset that must be unchanged for an append.
-pub const RESUME_WINDOW: usize = 4096;
-
-impl Resume {
-    /// The resume point after `data[..offset]`, which is the start of
-    /// the file the parse read.
-    pub fn at(data: &[u8], offset: usize, flags: u32) -> Option<Self> {
-        Some(Self {
-            offset: offset as u64,
-            tail_hash: resume_window_hash(data, offset)?,
-            flags,
-        })
-    }
-}
-
-/// `fnv1a` of the [`RESUME_WINDOW`] bytes ending at `offset` (fewer when
-/// the file is shorter). `None` when `offset` is past the end of `data`.
-pub fn resume_window_hash(data: &[u8], offset: usize) -> Option<u64> {
-    data.get(offset.saturating_sub(RESUME_WINDOW)..offset)
-        .map(fnv1a)
-}
-
-pub struct ParsedLine {
-    pub day: i32,
-    pub msg_id_hash: Option<u64>,
-    pub model: Option<String>,
-    pub input: u32,
-    pub output: u32,
-    pub cache_read: u32,
-    /// Total cache-creation tokens, both TTLs.
-    pub cache_create: u32,
-    /// Portion of `cache_create` written at the 1-hour TTL. A subset of
-    /// it, priced at a higher rate — see [`Tokens`].
-    pub cache_create_1h: u32,
-    // NOTE: when a provider (o1/o3-style reasoning models) starts emitting
-    // reasoning-class tokens, add `pub reasoning: u32` here, mirror it in
-    // Pricing + compute_cost, add a matching column to LineEntry / PreAgg
-    // in `cache/schema.rs` (re-checking the size_of asserts), and bump
-    // `VERSION`. Today every shipping provider maps cleanly into the four
-    // columns above so the slot would just waste bytes.
-}
+pub const RESUME_WINDOW: u64 = 4096;
 
 #[derive(Clone)]
 pub struct SourceFile {
@@ -110,137 +69,21 @@ pub struct SourceFile {
     pub size: u64,
 }
 
-/// Token counts for one pricing call.
-///
-/// `cache_write_1h` is the portion of `cache_write` written at the
-/// 1-hour TTL — a subset of it, not an amount on top. Anthropic bills
-/// the two cache TTLs at different multiples of the input rate (1.25×
-/// for five minutes, 2× for an hour), so one blended cache-write number
-/// cannot price a session that used both.
-#[derive(Clone, Copy, Default)]
-pub struct Tokens {
-    pub input: u64,
-    pub output: u64,
-    pub cache_write: u64,
-    pub cache_write_1h: u64,
-    pub cache_read: u64,
-}
-
-// Per-million-token prices. A provider returns one of these for each
-// model it knows about; a model no table covers is priced by
-// [`UNKNOWN_PRICING`] and reported, never guessed at.
-#[derive(Clone, Copy, Debug)]
-pub struct Pricing {
-    pub input: f64,
-    pub output: f64,
-    /// 5-minute cache-write tier.
-    pub cache_write: f64,
-    /// 1-hour cache-write tier. Providers without a second TTL set this
-    /// equal to `cache_write`.
-    pub cache_write_1h: f64,
-    pub cache_read: f64,
-}
-
-impl Pricing {
-    /// Per-column dollar cost for a token count. The single arithmetic
-    /// primitive — `price_columns` and the memoized `ModelRates` both
-    /// route through it so float-summation ordering stays identical
-    /// across cache build, totals, and report output.
-    ///
-    /// Both cache tiers land in the same (third) column: they are one
-    /// line item on the bill and one column in every report, priced at
-    /// two rates.
-    pub fn columns(&self, t: Tokens) -> [f64; 4] {
-        // Clamp: a provider claiming more 1h tokens than total cache
-        // writes is contradicting itself, and the subtraction below would
-        // underflow.
-        let long_ttl = t.cache_write_1h.min(t.cache_write);
-        let short_ttl = t.cache_write - long_ttl;
-        [
-            (t.input as f64) * self.input / 1_000_000.0,
-            (t.output as f64) * self.output / 1_000_000.0,
-            (long_ttl as f64).mul_add(self.cache_write_1h, (short_ttl as f64) * self.cache_write)
-                / 1_000_000.0,
-            (t.cache_read as f64) * self.cache_read / 1_000_000.0,
-        ]
-    }
-}
-
-/// Rates for a model no price table covers: zero across the board.
-///
-/// Zero is wrong, but wrong in a direction the totals make obvious. The
-/// Sonnet-tier default it replaces was wrong *plausibly* — which is how
-/// every `fable-5` token stayed billed at 30% of its real rate until a
-/// ccusage diff caught it.
-pub const UNKNOWN_PRICING: Pricing = Pricing {
-    input: 0.0,
-    output: 0.0,
-    cache_write: 0.0,
-    cache_write_1h: 0.0,
-    cache_read: 0.0,
-};
-
-/// How confident a provider is in the rate it returned.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Resolution {
-    /// Priced from a family-name match. No provider returns it — a
-    /// missing model fetches `LiteLLM` or bills at $0 — but `--json`
-    /// keeps "estimated" as a valid `resolution` value.
-    Estimated,
-    /// No table entry. Priced at zero (and, on a networked run, a
-    /// `LiteLLM` fetch is attempted before the usage cache is kept).
-    Unknown,
-}
-
-// Mutex rather than thread-local: pricing runs inside rayon's par_iter
-// during cache builds, and every worker's findings feed one report.
-static MODEL_RESOLUTIONS: OnceLock<Mutex<BTreeMap<String, Resolution>>> = OnceLock::new();
-
-/// Record a model priced by something less certain than an exact hit.
-pub fn note_model_resolution(name: &str, how: Resolution) {
-    if name.is_empty() {
-        return;
-    }
-    let map = MODEL_RESOLUTIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Ok(mut guard) = map.lock() {
-        // Worst verdict wins: a name resolved both ways across providers
-        // is only as good as its weakest resolution.
-        let slot = guard.entry(name.to_string()).or_insert(how);
-        *slot = (*slot).max(how);
-    }
-}
-
-/// Every model priced by heuristic or not priced at all, name-sorted.
-pub fn model_resolutions() -> Vec<(String, Resolution)> {
-    MODEL_RESOLUTIONS
-        .get()
-        .and_then(|m| m.lock().ok())
-        .map(|g| g.iter().map(|(k, v)| (k.clone(), *v)).collect())
-        .unwrap_or_default()
-}
-
-fn resolution_of(name: &str) -> Option<Resolution> {
-    MODEL_RESOLUTIONS.get()?.lock().ok()?.get(name).copied()
-}
-
-pub(crate) fn has_unpriced_models() -> bool {
-    !model_resolutions().is_empty()
-}
-
-pub(crate) fn clear_model_resolutions() {
-    if let Some(m) = MODEL_RESOLUTIONS.get() {
-        if let Ok(mut g) = m.lock() {
-            g.clear();
-        }
-    }
+/// What a provider can say about a model's price.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rate {
+    Priced(Pricing),
+    /// In no price table. Bills at $0 and is named in the report: a zero
+    /// is visibly wrong where a guess from a similar model wouldn't be.
+    Unpriced,
+    /// Not a real model; its calls don't count.
+    Skipped,
 }
 
 // ── Source trait ──
 //
 // The only thing a new provider writes. Everything else — cache, agg,
-// report — calls through these methods. A minimal new provider is four
-// methods (id, display_name, logs_dir, parse_session) + a price table;
-// the rest inherit sensible defaults.
+// report — calls through these methods.
 pub trait Source: Sync + Send {
     /// Stable short id, e.g. "claude-code", "codex". Used as the cache
     /// filename stem and as the `--source` flag value. Must match one
@@ -315,14 +158,14 @@ pub trait Source: Sync + Send {
     /// rebuild on every run.
     fn parse_session(&self, src: &SourceFile) -> Option<ParsedSession>;
 
-    /// Extend `prev` — this session as of its last parse, with
-    /// `prev.resume` set — by only the bytes appended since.
+    /// Parse only the lines `src` gained since `from`, a resume point an
+    /// earlier parse of it returned.
     ///
-    /// Must produce exactly what [`Source::parse_session`] would for the
-    /// whole file. `None` (the default) means "can't": the file no longer
-    /// extends what `prev` parsed, or the provider doesn't support
-    /// resuming, and the cache falls back to a full `parse_session`.
-    fn parse_appended(&self, _src: &SourceFile, _prev: ParsedSession) -> Option<ParsedSession> {
+    /// Folded onto that parse, the result must equal a
+    /// [`Source::parse_session`] of the whole file. `None` (the default)
+    /// means "can't": the file no longer extends what was parsed, or the
+    /// provider doesn't resume. The caller then parses the whole log.
+    fn parse_appended(&self, _src: &SourceFile, _from: Resume) -> Option<ParsedSession> {
         None
     }
 
@@ -369,35 +212,34 @@ pub trait Source: Sync + Send {
         None
     }
 
-    /// Bucket key grouping one session into a browser "project".
+    /// What makes two sessions the same project.
     ///
-    /// The default is the file's parent directory, which is right for
-    /// providers that store one directory per project. Providers with a
-    /// flat log layout override — Codex writes everything under
-    /// `YYYY/MM/DD/`, so keying on the directory would invent one
-    /// project per calendar day.
-    fn project_key(&self, path: &Path, _cwd: Option<&str>) -> String {
-        path.parent().unwrap_or(path).to_string_lossy().into_owned()
-    }
+    /// Every view groups by this, so they agree on what a project is.
+    /// `cwd` is the directory the session was run in, when recorded.
+    fn project_key(&self, path: &Path, cwd: Option<&str>) -> String;
 
-    /// Pricing for a given model, honoring the user's config overrides.
+    /// The name to show for the project `key`, given every directory its
+    /// sessions were run in.
+    fn project_name(&self, key: &str, cwds: &BTreeSet<&str>) -> String;
+
+    /// The command that reopens the session logged at `path`, or `None`
+    /// when the provider has none.
+    fn resume_command(&self, session: &crate::parse::Session) -> Option<Vec<String>>;
+
+    /// `model`'s rate, with the user's config overrides applied.
     ///
     /// Not implemented by providers — they write [`Source::base_price`].
-    /// Applying overrides here rather than in each provider is what
-    /// guarantees a new provider picks them up for free instead of
-    /// quietly ignoring the config.
-    fn price(&self, model: Option<&str>) -> &Pricing {
-        if let Some(name) = model {
-            if let Some(p) = price_override(name) {
-                return p;
-            }
+    fn rate(&self, model: &str) -> Rate {
+        if self.skip_model(model) {
+            return Rate::Skipped;
         }
-        self.base_price(model)
+        price_override(model)
+            .or_else(|| self.base_price(model))
+            .map_or(Rate::Unpriced, |p| Rate::Priced(*p))
     }
 
-    /// This provider's own rate for a model. `None` means "unknown
-    /// model" — the implementation decides the fallback.
-    fn base_price(&self, model: Option<&str>) -> &Pricing;
+    /// This provider's own price for a model it knows.
+    fn base_price(&self, model: &str) -> Option<&Pricing>;
 
     /// Normalize a model name for display (strip vendor prefix, date
     /// suffix, etc.). `"claude-opus-4-6-20251205"` → `"opus-4-6"`. Returns
@@ -410,140 +252,6 @@ pub trait Source: Sync + Send {
     /// Claude's `<synthetic>` compaction) override to filter.
     fn skip_model(&self, _model: &str) -> bool {
         false
-    }
-
-    /// Price tokens against this provider's rate table, returning the
-    /// per-column dollar cost (`input`, `output`, `cache_write`, `cache_read`).
-    /// Single arithmetic source of truth — every cost-producing site
-    /// (cache build, per-session totals, JSON output) routes through
-    /// this method so floating-point ordering stays identical.
-    fn price_columns(&self, model: Option<&str>, t: Tokens) -> [f64; 4] {
-        self.price(model).columns(t)
-    }
-
-    /// Sum-of-columns convenience for callers that don't need the split.
-    fn compute_cost(&self, model: Option<&str>, t: Tokens) -> f64 {
-        self.price_columns(model, t).iter().sum()
-    }
-}
-
-// ── Per-model rate memoization ──
-
-/// Per-model rate cache, indexed by the cache's `model_id`.
-///
-/// Resolves each interned model's pricing + skip flag exactly once. The
-/// `LiteLLM` lookup (candidate-list allocation + boundary substring scan
-/// over ~20k keys) is the expensive part of pricing and is identical for
-/// every line of a given model, so the per-line aggregation loops resolve
-/// through this table — one lookup per distinct model, not one per line.
-pub struct ModelRates {
-    pricing: Vec<Pricing>,
-    skip: Vec<bool>,
-    /// No table priced the model (it bills at zero).
-    unpriced: Vec<bool>,
-    unknown: Pricing,
-}
-
-/// One model's resolved rate, as [`ModelRates::resolved`] hands it out
-/// for storage and [`ModelRates::from_resolved`] takes it back.
-#[derive(Clone, Copy)]
-pub struct ResolvedRate {
-    pub pricing: Pricing,
-    pub skip: bool,
-    pub unpriced: bool,
-}
-
-fn resolve<S: Source + ?Sized>(source: &S, model: &str) -> ResolvedRate {
-    // Skipped models are never priced. `<synthetic>` isn't a real model
-    // and has no rate anywhere, so pricing it would report it as unpriced
-    // on every run — a warning about a line the report deliberately drops.
-    if source.skip_model(model) {
-        return ResolvedRate {
-            pricing: UNKNOWN_PRICING,
-            skip: true,
-            unpriced: false,
-        };
-    }
-    let pricing = *source.price(Some(model));
-    ResolvedRate {
-        pricing,
-        skip: false,
-        // A provider notes each model it couldn't price while pricing it.
-        unpriced: resolution_of(model) == Some(Resolution::Unknown),
-    }
-}
-
-impl ModelRates {
-    pub fn build<S: Source + ?Sized>(source: &S, models: &[String]) -> Self {
-        Self::build_with_prior(source, models, &rustc_hash::FxHashMap::default())
-    }
-
-    /// [`ModelRates::build`], taking a model's rate from `prior` (rates
-    /// resolved earlier under the same price tables) instead of resolving
-    /// it again. Resolving any model the bundled table lacks loads
-    /// `prices.json`, so a rebuild that only appended rows to known
-    /// models then never parses it.
-    pub fn build_with_prior<S: Source + ?Sized>(
-        source: &S,
-        models: &[String],
-        prior: &rustc_hash::FxHashMap<String, ResolvedRate>,
-    ) -> Self {
-        let rates: Vec<ResolvedRate> = models
-            .iter()
-            .map(|m| prior.get(m).copied().unwrap_or_else(|| resolve(source, m)))
-            .collect();
-        Self::from_resolved(models, &rates, *source.price(None))
-    }
-
-    /// Rates resolved earlier for `models` (same order), plus the
-    /// no-model rate. Notes each unpriced model, as resolving it afresh
-    /// would, so the report's unpriced-models note is unchanged.
-    pub fn from_resolved(models: &[String], rates: &[ResolvedRate], unknown: Pricing) -> Self {
-        for (m, r) in models.iter().zip(rates) {
-            if r.unpriced {
-                note_model_resolution(m, Resolution::Unknown);
-            }
-        }
-        Self {
-            pricing: rates.iter().map(|r| r.pricing).collect(),
-            skip: rates.iter().map(|r| r.skip).collect(),
-            unpriced: rates.iter().map(|r| r.unpriced).collect(),
-            unknown,
-        }
-    }
-
-    /// Each model id's rate, in id order, and the no-model rate.
-    pub fn resolved(&self) -> (Vec<ResolvedRate>, Pricing) {
-        let rates = self
-            .pricing
-            .iter()
-            .zip(&self.skip)
-            .zip(&self.unpriced)
-            .map(|((p, s), u)| ResolvedRate {
-                pricing: *p,
-                skip: *s,
-                unpriced: *u,
-            })
-            .collect();
-        (rates, self.unknown)
-    }
-
-    /// `mid == u16::MAX` means "no model" — never skipped (matches the
-    /// `model_name.is_some_and(skip_model)` shape it replaces).
-    pub fn skip(&self, mid: u16) -> bool {
-        mid != u16::MAX && self.skip.get(mid as usize).copied().unwrap_or(false)
-    }
-
-    /// Per-column cost for `mid`'s rate. `u16::MAX` (or an out-of-range
-    /// id) falls back to the provider's unknown-model pricing — identical
-    /// to `price_columns(None, …)`.
-    pub fn columns(&self, mid: u16, t: Tokens) -> [f64; 4] {
-        let p = if mid == u16::MAX {
-            &self.unknown
-        } else {
-            self.pricing.get(mid as usize).unwrap_or(&self.unknown)
-        };
-        p.columns(t)
     }
 }
 
@@ -637,11 +345,11 @@ fn scan_dir_recursive(dir: &Path, depth_left: usize, out: &mut Vec<SourceFile>) 
 // site instead would touch the cache, parse, report and web layers to
 // carry something only the scanner needs.
 
-static LOG_ROOTS: OnceLock<Vec<(String, Vec<PathBuf>)>> = OnceLock::new();
+static LOG_ROOTS: OnceLock<Vec<(SourceKind, Vec<PathBuf>)>> = OnceLock::new();
 
 /// Install per-source log-root overrides. Only the first call takes
 /// effect, which is the one `main` makes before any scan.
-pub fn set_log_roots(roots: Vec<(String, Vec<PathBuf>)>) {
+pub fn set_log_roots(roots: Vec<(SourceKind, Vec<PathBuf>)>) {
     let _ = LOG_ROOTS.set(roots);
 }
 
@@ -651,7 +359,7 @@ fn log_root_override(id: &str) -> Option<&'static [PathBuf]> {
     LOG_ROOTS
         .get()?
         .iter()
-        .find(|(k, _)| k == id)
+        .find(|(k, _)| pick(*k).id() == id)
         .map(|(_, v)| v.as_slice())
 }
 
@@ -679,8 +387,8 @@ fn price_override(model: &str) -> Option<&'static Pricing> {
 
 /// Digest of the active price overrides, or 0 when there are none.
 ///
-/// Costs are baked into the aggregation cache at build time, so the
-/// cache filename has to change when the rates do.
+/// Part of the cache filename, so runs with and without a config don't
+/// invalidate each other's cache.
 pub fn price_override_digest() -> u64 {
     let Some(list) = PRICE_OVERRIDES.get() else {
         return 0;
@@ -714,7 +422,8 @@ pub fn price_override_digest() -> u64 {
 // the singleton trait object. Adding a new provider is three lines
 // here plus the provider file.
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub enum SourceKind {
     #[default]
     ClaudeCode,
@@ -729,6 +438,13 @@ impl SourceKind {
     pub const ALL: [Self; 2] = [Self::ClaudeCode, Self::Codex];
 }
 
+impl TryFrom<String> for SourceKind {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
 impl std::str::FromStr for SourceKind {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -739,58 +455,6 @@ impl std::str::FromStr for SourceKind {
                 "unknown source {other:?}; known: claude-code (aliases: claude, cc), codex (aliases: openai, cdx)"
             )),
         }
-    }
-}
-
-/// Rendering-only provider for a cross-source union (`--all`).
-///
-/// A union has no log directory and no rate table of its own: the rows
-/// were already priced by each contributing provider and their model
-/// names already shortened by whichever provider produced them. So the
-/// methods below are not stubs — they state exactly that. `logs_dir` is
-/// `None` because a union owns no files, `normalize_model` is identity
-/// because the names arrive pre-normalized, and `base_price` is zero
-/// because nothing routed through here is ever priced again.
-pub struct Union;
-
-/// Rate table for [`Union`]. Never applied — a merged rollup carries
-/// costs computed by the contributing providers — but a real zero is a
-/// safer answer than a plausible-looking guess if it ever were.
-static UNION_ZERO_RATE: Pricing = Pricing {
-    input: 0.0,
-    output: 0.0,
-    cache_write: 0.0,
-    cache_write_1h: 0.0,
-    cache_read: 0.0,
-};
-
-impl Source for Union {
-    fn id(&self) -> &'static str {
-        "all"
-    }
-
-    fn display_name(&self) -> &'static str {
-        "All providers"
-    }
-
-    fn logs_dir(&self) -> Option<PathBuf> {
-        None
-    }
-
-    fn parse_session(&self, _src: &SourceFile) -> Option<ParsedSession> {
-        None
-    }
-
-    fn parse_messages(&self, _path: &Path) -> Option<crate::parse::Session> {
-        None
-    }
-
-    fn base_price(&self, _model: Option<&str>) -> &Pricing {
-        &UNION_ZERO_RATE
-    }
-
-    fn normalize_model<'a>(&self, model: &'a str) -> Cow<'a, str> {
-        Cow::Borrowed(model)
     }
 }
 
@@ -822,13 +486,7 @@ pub fn path_hash(p: &Path) -> u64 {
     fnv1a(p.to_string_lossy().as_bytes())
 }
 
-/// Days since 1970-01-01 UTC for the given timestamp.
-pub fn day_from_ts(ts: DateTime<Utc>) -> i32 {
-    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or_default();
-    ts.date_naive().signed_duration_since(epoch).num_days() as i32
-}
-
-/// Inverse of `day_from_ts` — `NaiveDate` for a day-since-epoch index.
+/// The date `days` after 1970-01-01.
 pub fn day_to_date(days: i32) -> NaiveDate {
     let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or_default();
     epoch
@@ -859,24 +517,10 @@ pub fn prettify_cwd(cwd: &str) -> String {
     prettify_user_path(&parts).unwrap_or_else(|| cwd.to_string())
 }
 
-/// Replace control characters with spaces.
-///
-/// Shared by the providers so a session display name stored in the cache
-/// is clean regardless of which provider produced it (renderers can still
-/// defensively re-escape).
-pub fn sanitize_control(s: &str) -> String {
-    if !s.contains(|c: char| c.is_control()) {
-        return s.to_string();
-    }
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::float_cmp)]
 mod tests {
-    use super::{Pricing, Source, Tokens};
+    use super::{Pricing, Rate, Source};
 
     /// `builtin_price` binary-searches this; unsorted means silent misses.
     #[test]
@@ -897,8 +541,7 @@ mod tests {
     }
 
     /// The fd-relative Unix walk must see exactly what the `std::fs` one
-    /// does, in the same order: the cache validates by session count, and
-    /// build order breaks `started_at` ties.
+    /// does: the cache validates by session count.
     #[cfg(unix)]
     #[test]
     fn unix_scan_matches_std_walk() {
@@ -1011,6 +654,20 @@ mod tests {
             "append seen through a reused listing"
         );
 
+        // A directory that can't be read once is read as soon as it can.
+        let locked = r.join("proj-b/a");
+        let set_mode = |mode| {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        fs::remove_file(&snap).expect("rm snapshot");
+        set_mode(0o000);
+        let (_, while_locked) = fd_walk();
+        set_mode(0o755);
+        let (_, unlocked) = fd_walk();
+        assert_eq!(while_locked.len(), 4);
+        assert_eq!(key(&unlocked), std_walk(), "read once it is readable");
+
         // A new or removed file changes its directory's mtime.
         touch("proj-a/u1/subagents/agent-2.jsonl", "{}\n");
         fs::remove_file(r.join("proj-b/a/b/c/d/e/f/deepest.jsonl")).expect("rm");
@@ -1036,162 +693,49 @@ mod tests {
         out
     }
 
-    /// `fable-5` carries no family token, so any family-name fallback
-    /// would bill it at the Sonnet tier — 30% of true cost.
     #[test]
-    fn fable_is_priced_from_the_table_not_a_family_guess() {
-        let p = super::claude_code::ClaudeCode.price(Some("claude-fable-5-20260601"));
-        assert_eq!(p.input, 10.0, "fable-5 input rate");
-        assert_eq!(p.output, 50.0, "fable-5 output rate");
-        assert_eq!(p.cache_write, 12.5, "fable-5 5-minute cache write");
-        assert_eq!(p.cache_write_1h, 20.0, "fable-5 1-hour cache write");
-        assert_eq!(p.cache_read, 1.0, "fable-5 cache read");
-        // Exact table hit after the date suffix is stripped — not a guess.
-        assert!(
-            !super::model_resolutions()
-                .iter()
-                .any(|(n, _)| n.contains("fable")),
-            "an exact table hit must not be reported as estimated or unknown"
+    fn dated_names_price_as_their_model() {
+        let rate = super::claude_code::ClaudeCode.rate("claude-fable-5-20260601");
+        assert_eq!(
+            rate,
+            Rate::Priced(Pricing {
+                input: 10.0,
+                output: 50.0,
+                cache_write: 12.5,
+                cache_write_1h: 20.0,
+                cache_read: 1.0,
+            })
         );
     }
 
     #[test]
     fn fable_5_1_and_opus_5_5_are_in_the_builtin_table() {
-        let fable = super::prices::builtin_price("claude-fable-5-1")
-            .expect("fable-5-1 must be in the baked-in table");
-        assert_eq!(fable.input, 10.0);
-        assert_eq!(fable.output, 50.0);
+        let fable = super::prices::builtin_price("claude-fable-5-1").expect("fable-5-1");
         assert_eq!(
-            fable.cache_read, 0.25,
-            "Fable 5.1 cache hits are 0.025× input"
+            (fable.input, fable.output, fable.cache_read),
+            (10.0, 50.0, 0.25)
         );
-        let opus = super::prices::builtin_price("claude-opus-5-5")
-            .expect("opus-5-5 must be in the baked-in table");
-        assert_eq!(opus.input, 4.0);
-        assert_eq!(opus.output, 20.0);
-        assert_eq!(opus.cache_read, 0.20, "Opus 5.5 cache hits are 0.05× input");
-        // Dated log names strip to the same keys.
+        let opus = super::prices::builtin_price("claude-opus-5-5").expect("opus-5-5");
         assert_eq!(
-            super::prices::builtin_price("claude-opus-5-5-20260922").map(|p| p.cache_read),
-            Some(0.20)
+            (opus.input, opus.output, opus.cache_read),
+            (4.0, 20.0, 0.20)
         );
     }
 
-    /// An opus-shaped name that no table knows must be $0, not a
-    /// family-tier guess (which would bill Opus 5.5 as Opus 5).
+    /// A name no table has is unpriced, even one shaped like a model that
+    /// is: a family-tier guess would bill it plausibly and wrongly.
     #[test]
-    fn unknown_opus_shaped_name_is_not_estimated() {
-        let name = "claude-opus-99-not-in-any-table";
-        let p = super::claude_code::ClaudeCode.price(Some(name));
-        assert_eq!(p.input, 0.0);
-        assert_eq!(p.cache_read, 0.0);
-        let found = super::model_resolutions();
-        assert!(
-            found
-                .iter()
-                .any(|(n, r)| n == name && *r == super::Resolution::Unknown),
-            "unpriced opus-shaped name must be unknown, not estimated: {found:?}"
-        );
-        assert!(
-            !found
-                .iter()
-                .any(|(_, r)| *r == super::Resolution::Estimated),
-            "no model may be family-estimated: {found:?}"
-        );
-    }
-
-    /// A model no table knows is zeroed and named, not billed at
-    /// whichever tier the match arms happened to end on.
-    #[test]
-    fn unrecognized_model_prices_at_zero_and_is_reported() {
-        let name = "some-vendor-model-that-does-not-exist-9";
-        let p = super::claude_code::ClaudeCode.price(Some(name));
-        assert_eq!(p.input, 0.0);
-        assert_eq!(p.output, 0.0);
-        assert_eq!(p.cache_read, 0.0);
-        let found = super::model_resolutions();
-        assert!(
-            found
-                .iter()
-                .any(|(n, r)| n == name && *r == super::Resolution::Unknown),
-            "unpriced model must be reported: {found:?}"
-        );
-    }
-
-    // Claude Opus 4.x, mirroring `claude_code::OPUS`.
-    const OPUS: Pricing = Pricing {
-        input: 5.0,
-        output: 25.0,
-        cache_write: 6.25,
-        cache_write_1h: 10.0,
-        cache_read: 0.50,
-    };
-
-    /// Cache writes bill at two rates, and the 1-hour count is a subset
-    /// of the total rather than an amount on top of it.
-    ///
-    /// Reading only `cache_creation_input_tokens` and pricing all of it
-    /// at the 5-minute rate under-reported real spend by 5.6% on a
-    /// year of local logs, so this pins the split, not just the sum.
-    #[test]
-    fn cache_writes_price_per_ttl() {
-        let short_ttl = OPUS.columns(Tokens {
-            cache_write: 1_000_000,
-            ..Tokens::default()
-        });
-        assert_eq!(short_ttl[2], 6.25);
-
-        let long_ttl = OPUS.columns(Tokens {
-            cache_write: 1_000_000,
-            cache_write_1h: 1_000_000,
-            ..Tokens::default()
-        });
-        assert_eq!(long_ttl[2], 10.0, "a full 1h write bills at 2x input");
-
-        let mixed = OPUS.columns(Tokens {
-            cache_write: 1_000_000,
-            cache_write_1h: 400_000,
-            ..Tokens::default()
-        });
+    fn unknown_models_are_unpriced_not_estimated() {
+        for name in ["claude-opus-99-not-in-any-table", "some-vendor-model-9"] {
+            assert_eq!(
+                super::claude_code::ClaudeCode.rate(name),
+                Rate::Unpriced,
+                "{name}"
+            );
+        }
         assert_eq!(
-            mixed[2], 7.75,
-            "600k at 6.25/M plus 400k at 10.0/M — the 1h count is part of the total, not extra"
+            super::claude_code::ClaudeCode.rate("<synthetic>"),
+            Rate::Skipped
         );
-    }
-
-    /// A provider reporting more 1h tokens than total cache writes is
-    /// contradicting itself; clamp rather than bill the excess or
-    /// underflow the 5-minute remainder.
-    #[test]
-    fn nonsensical_1h_share_is_clamped() {
-        let over = OPUS.columns(Tokens {
-            cache_write: 1_000_000,
-            cache_write_1h: 5_000_000,
-            ..Tokens::default()
-        });
-        assert_eq!(over[2], 10.0);
-    }
-
-    /// Providers with one cache tier set both rates equal, so the split
-    /// is a no-op for them however the tokens are attributed.
-    #[test]
-    fn single_tier_providers_are_unaffected() {
-        let gpt5 = Pricing {
-            input: 1.25,
-            output: 10.0,
-            cache_write: 1.25,
-            cache_write_1h: 1.25,
-            cache_read: 0.125,
-        };
-        let split = Tokens {
-            cache_write: 800_000,
-            cache_write_1h: 800_000,
-            ..Tokens::default()
-        };
-        let flat = Tokens {
-            cache_write: 800_000,
-            ..Tokens::default()
-        };
-        assert_eq!(gpt5.columns(flat)[2], gpt5.columns(split)[2]);
     }
 }
