@@ -55,7 +55,7 @@ memchr = "2"
 bytemuck = { version = "1", features = ["derive"] }
 rustc-hash = "2"
 rayon = "1.12"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 itoa = "1"
 # Display-width-aware truncation/padding in the CLI tables (and the TUI).
 # Tiny (~30KB of tables), no transitive deps.
